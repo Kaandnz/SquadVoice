@@ -75,7 +75,7 @@ SquadVoice, küçük bir arkadaş grubunun (oda başına en fazla **10 kişi**) 
 
 <p align="center"><img src="docs/screenshots/auth.png" alt="Giriş ekranı" width="520"></p>
 
-E-posta veya kullanıcı adıyla giriş, davet koduyla kayıt, şifre sıfırlama. Bir davet linkiyle (`?davet=KOD`) gelen kullanıcı hesap açınca odaya otomatik katılır.
+E-posta veya kullanıcı adıyla giriş, web'de **Google ile giriş**, davet koduyla kayıt, şifre sıfırlama. Bir davet linkiyle (`?davet=KOD`) gelen kullanıcı hesap açınca odaya otomatik katılır.
 
 ### Yazılı Sohbet
 
@@ -387,6 +387,8 @@ Mevcut bir projen varsa sadece `npx -y firebase-tools@latest use PROJE_ID` çal�
 1. **Authentication → Sign-in method:** `Email/Password` sağlayıcısını aç (veya `npx -y firebase-tools@latest deploy --only auth`).
 2. **Realtime Database → Create Database:** bölge olarak **Belgium (`europe-west1`)**, mod olarak **Locked mode** seç.
 3. **Project Settings → Your apps → Web (`</>`)** ile bir web uygulaması ekle. Verilen `firebaseConfig` değerlerini `client/.env.example` dosyasını `client/.env` olarak kopyalayıp içine yaz.
+4. **Google ile giriş (opsiyonel):** **Authentication → Sign-in method → Add new provider → Google → Enable**, bir *Project support email* seç, kaydet. **Authentication → Settings → Authorized domains** listesinde web uygulamasının açıldığı her alan adı olmalı (`PROJE.web.app`, `PROJE.firebaseapp.com` ve `localhost` varsayılan olarak ekli; kendi alan adını kullanıyorsan onu ekle). Giriş ekranında "uygulama doğrulanmadı / erişim engellendi" görülürse Google Cloud Console → **Google Auth Platform → Audience** bölümünde uygulamayı *In production* yap (yalnızca ad/e-posta izni istendiği için doğrulama gerekmez). Google girişi yalnızca web sürümünde görünür: Google, Android ve masaüstü uygulamasının gömülü tarayıcısında (WebView) girişi engelliyor (`disallowed_useragent`). Web'de Google ile kayıt olan biri uygulamalarda **Şifremi Unuttum** ile Gmail adresine şifre belirleyip e-posta + şifreyle girebilir.
+5. **Şifre sıfırlama maili:** **Project settings → General → Public-facing name** alanına `SquadVoice` yaz (boşsa mailde `project-123…` gibi bir ad görünür). **Authentication → Templates → Password reset** şablonunda *Customize action URL* boş kalmalı (varsayılan `https://PROJE.firebaseapp.com/__/auth/action`). Şablonu elle düzenlediysen içinde `%LINK%` olduğundan emin ol ya da varsayılana döndür. Uygulama maili Türkçe ister ve sıfırlamadan sonra uygulamaya dönen bir "Devam" bağlantısı ekler; action URL uygulamanın kendi adresine yönlendirilmişse uygulama sıfırlamayı kendisi tamamlar.
 
 ### 3. Kuralları ve uygulamayı yayınla
 
@@ -678,6 +680,16 @@ Gürültü azaltma modunu **RNNoise** veya **GTCRN** (hafif), en zor ortamlar i�
 <summary><b>Android'de ekran kapanınca ses kesiliyor</b></summary>
 
 Tarayıcı yerine Android uygulamasını (`.apk`) kullan ve bildirim iznini ver. Bazı üreticilerde (Xiaomi, Samsung vb.) uygulama için pil optimizasyonunu kapatman gerekebilir.
+
+</details>
+
+<details>
+<summary><b>Şifre sıfırlama maili gelmiyor ya da bağlantısı açılmıyor</b></summary>
+
+- Mail `noreply@PROJE.firebaseapp.com` adresinden gelir ve sık sık Spam/Gereksiz klasörüne düşer. Gmail spam'deki maillerin bağlantılarını kapatır: önce **Spam değil** de, sonra bağlantıya tıkla.
+- Bağlantı 1 saat geçerlidir ve bir kez kullanılır; süresi dolduysa giriş ekranından yeni bağlantı iste.
+- Sadece kullanıcı adıyla (e-postasız) açılan hesaplara sıfırlama maili gönderilemez.
+- Mail İngilizce, adı `project-…` gibi görünüyorsa ya da bağlantı bozuksa [Firebase Console adımlarına](#2-firebase-consoleda-servisleri-aç) bak (madde 5).
 
 </details>
 

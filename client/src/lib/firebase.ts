@@ -35,6 +35,15 @@ export function validateEmail(email: string): string {
   return clean;
 }
 
+/**
+ * Accounts opened with only a username get a made-up address on this domain. Nobody
+ * receives mail there, so a password reset for such an account can never arrive.
+ */
+export const SYNTHETIC_EMAIL_DOMAIN = 'squadvoice.app';
+
+/** Language of Firebase's emails, its reset page and the Google account picker. */
+export const AUTH_LANGUAGE = 'tr';
+
 export function usernameToEmail(usernameOrEmail: string): string {
   const trimmed = usernameOrEmail.trim().toLowerCase();
   if (trimmed.includes('@')) {
@@ -43,7 +52,47 @@ export function usernameToEmail(usernameOrEmail: string): string {
   if (trimmed.length < 2 || trimmed.length > 24 || !/^[a-z0-9_.-]+$/.test(trimmed)) {
     throw new Error('Kullanıcı adı 2-24 karakter olmalı ve sadece harf, rakam, _ . - içermelidir.');
   }
-  return `${trimmed}@squadvoice.app`;
+  return `${trimmed}@${SYNTHETIC_EMAIL_DOMAIN}`;
+}
+
+export function isSyntheticEmail(email: string): boolean {
+  return email.trim().toLowerCase().endsWith(`@${SYNTHETIC_EMAIL_DOMAIN}`);
+}
+
+const TURKISH_TO_ASCII: Record<string, string> = {
+  ç: 'c',
+  ğ: 'g',
+  ı: 'i',
+  i̇: 'i',
+  ö: 'o',
+  ş: 's',
+  ü: 'u',
+};
+
+function toUsernameChars(raw: string): string {
+  return raw
+    .toLocaleLowerCase('tr')
+    .replace(/[çğıöşü]|i̇/g, (ch) => TURKISH_TO_ASCII[ch] ?? '')
+    .normalize('NFKD')
+    .replace(/[^a-z0-9_.-]/g, '')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 24);
+}
+
+/**
+ * Username for someone signing up with Google: the part of their address before the @,
+ * else their Google name, else a fixed prefix plus part of the account id.
+ */
+export function usernameFromGoogleProfile(
+  email: string | null | undefined,
+  displayName: string | null | undefined,
+  uid: string,
+): string {
+  const fromEmail = toUsernameChars(email?.split('@')[0] ?? '');
+  if (fromEmail.length >= 2) return fromEmail;
+  const fromName = toUsernameChars(displayName ?? '');
+  if (fromName.length >= 2) return fromName;
+  return `oyuncu${toUsernameChars(uid).slice(0, 6) || '1'}`;
 }
 
 export function normalizeIceServersField(raw: unknown): RTCIceServer[] {

@@ -11,6 +11,16 @@ export function isNativeAppRuntime(): boolean {
   return isTauriRuntime() || isNativeMobileRuntime();
 }
 
+/**
+ * Google refuses to sign in inside embedded web views (error "disallowed_useragent"),
+ * which is what the Android app (Capacitor WebView) and the desktop app (Tauri) are.
+ * Firebase's popup also needs an http(s) page on an authorized domain, which those
+ * local app origins aren't. So Google sign-in is offered in the browser only.
+ */
+export function isGoogleSignInAvailable(): boolean {
+  return !isNativeAppRuntime();
+}
+
 export function isDesktopPlatform(): boolean {
   if (typeof navigator === 'undefined') return true;
   return !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent);

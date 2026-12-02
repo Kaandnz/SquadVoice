@@ -172,7 +172,12 @@ export interface AppState {
     inviteCode: string,
     serverUrl?: string,
   ) => Promise<void>;
+  /** Web only (see isGoogleSignInAvailable). The invite code is the one typed on sign-up. */
+  loginWithGoogle: (inviteCode?: string) => Promise<void>;
   resetPassword: (email: string) => Promise<void>;
+  /** For a reset link that opened the app: checks it and returns the account's email. */
+  checkPasswordResetLink: (oobCode: string) => Promise<string>;
+  finishPasswordReset: (oobCode: string, newPassword: string) => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   updateOwnProfile: (patch: {
     display_name?: string;
@@ -1165,6 +1170,23 @@ async function initializeFirebaseSession(user: PublicUser) {
   setupPttBinding(audioSettings);
 }
 
+/** Picks up a Google sign-in that went through a full-page redirect (popup was blocked). */
+async function finishGoogleRedirect() {
+  try {
+    const result = await firebaseBackend.completeGoogleRedirect();
+    if (result?.kind !== 'signed-in') return;
+    // An existing profile is picked up by observeAuth; a new one only exists from now on.
+    if (result.created && useAppStore.getState().user?.id !== result.user.id) {
+      await initializeFirebaseSession(result.user);
+    }
+  } catch (err) {
+    useAppStore.setState({
+      authLoading: false,
+      authError: err instanceof Error ? err.message : 'Google ile giriş yapılamadı',
+    });
+  }
+}
+
 function handleWsEvent(event: WsServerEvent) {
   const state = useAppStore.getState();
 
@@ -1441,6 +1463,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           });
         }
       });
+      void finishGoogleRedirect();
       return;
     }
 
@@ -1533,12 +1556,42 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  loginWithGoogle: async (inviteCode = '') => {
+    if (!get().firebaseMode) {
+      throw new Error('Google ile giriş yalnızca Firebase modunda desteklenir.');
+    }
+    set({ authLoading: true, authError: null });
+    try {
+      // Kept in sessionStorage so it also survives the redirect fallback.
+      if (inviteCode.trim()) {
+        savePendingInvite(inviteCode.trim());
+      }
+      const result = await firebaseBackend.signInWithGoogle();
+      if (result.kind === 'cancelled') {
+        set({ authLoading: false });
+        return;
+      }
+      await initializeFirebaseSession(result.user);
+    } catch (err) {
+      set({
+        authLoading: false,
+        authError: err instanceof Error ? err.message : 'Google ile giriş yapılamadı',
+      });
+      throw err;
+    }
+  },
+
   resetPassword: async (email) => {
     if (!get().firebaseMode) {
       throw new Error('Şifre sıfırlama e-postası yalnızca Firebase modunda desteklenir.');
     }
     await firebaseBackend.resetPassword(email);
   },
+
+  checkPasswordResetLink: (oobCode) => firebaseBackend.checkPasswordResetLink(oobCode),
+
+  finishPasswordReset: (oobCode, newPassword) =>
+    firebaseBackend.finishPasswordReset(oobCode, newPassword),
 
   changePassword: async (currentPassword, newPassword) => {
     if (!get().firebaseMode) {

@@ -4,9 +4,40 @@ import {
   dmPairId,
   getStaticIceServers,
   normalizeIceServersField,
+  isSyntheticEmail,
   resolveIceServers,
+  usernameFromGoogleProfile,
   usernameToEmail,
 } from './firebase';
+
+describe('usernameFromGoogleProfile', () => {
+  it('uses the part of the address before the @', () => {
+    expect(usernameFromGoogleProfile('Kaan.Deniz@gmail.com', 'Kaan Deniz', 'uid')).toBe(
+      'kaan.deniz',
+    );
+  });
+
+  it('turns Turkish letters into plain ones and drops what usernames cannot hold', () => {
+    expect(usernameFromGoogleProfile('Çağrı+Öz@gmail.com', null, 'uid')).toBe('cagrioz');
+    expect(usernameFromGoogleProfile(null, 'İlkay Şen', 'uid')).toBe('ilkaysen');
+  });
+
+  it('keeps it within 24 characters', () => {
+    const long = `${'a'.repeat(40)}@example.com`;
+    expect(usernameFromGoogleProfile(long, null, 'uid')).toHaveLength(24);
+  });
+
+  it('falls back to the account id when nothing usable is left', () => {
+    expect(usernameFromGoogleProfile('李@example.com', '李', 'AbC123xyz')).toBe('oyuncuabc123');
+  });
+});
+
+describe('isSyntheticEmail', () => {
+  it('spots the made-up address of a username-only account', () => {
+    expect(isSyntheticEmail('Kagan@SquadVoice.app')).toBe(true);
+    expect(isSyntheticEmail('kagan@gmail.com')).toBe(false);
+  });
+});
 
 describe('dmPairId', () => {
   it('produces identical pair IDs regardless of user order', () => {

@@ -1,13 +1,19 @@
 import {
+  confirmPasswordReset,
   createUserWithEmailAndPassword,
   deleteUser,
   EmailAuthProvider,
+  getRedirectResult,
+  GoogleAuthProvider,
   onAuthStateChanged,
   reauthenticateWithCredential,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
+  signInWithPopup,
+  signInWithRedirect,
   signOut,
   updatePassword,
+  verifyPasswordResetCode,
   type User as FirebaseAuthUser,
 } from 'firebase/auth';
 import {
@@ -40,8 +46,17 @@ import type {
   UserStatus,
   VoiceMemberState,
 } from '../types/protocol';
-import { getFirebaseServices, usernameToEmail, validateEmail } from './firebase';
-import { extractInviteCode, generateInviteCode } from './invite';
+import { resolveAuthContinueUrl } from './authLinks';
+import {
+  AUTH_LANGUAGE,
+  getFirebaseServices,
+  isSyntheticEmail,
+  usernameFromGoogleProfile,
+  usernameToEmail,
+  validateEmail,
+} from './firebase';
+import { extractInviteCode, generateInviteCode, peekPendingInvite } from './invite';
+import { isNativeAppRuntime } from './platform';
 import { sanitizeRtcPayload } from './sdp';
 
 const AVATAR_COLORS = [
@@ -123,8 +138,35 @@ function pickAvatarColor(seed: string): string {
   return AVATAR_COLORS[sum % AVATAR_COLORS.length];
 }
 
+function authErrorCode(err: unknown): string {
+  return (err as { code?: string })?.code || '';
+}
+
+const AUTH_ERROR_MESSAGES: Record<string, string> = {
+  'auth/expired-action-code':
+    'Bu sıfırlama bağlantısının süresi dolmuş. Giriş ekranından yeni bir bağlantı iste.',
+  'auth/invalid-action-code':
+    'Bu sıfırlama bağlantısı geçersiz ya da daha önce kullanılmış. Giriş ekranından yeni bir bağlantı iste.',
+  'auth/user-disabled': 'Bu hesap devre dışı bırakılmış.',
+  'auth/missing-email': 'E-posta adresini yaz.',
+  'auth/network-request-failed': 'İnternet bağlantısı kurulamadı. Bağlantını kontrol edip tekrar dene.',
+  'auth/operation-not-allowed':
+    'Bu giriş yöntemi henüz açılmamış. Yöneticinin Firebase Console’da açması gerekiyor.',
+  'auth/unauthorized-domain':
+    'Bu adres Firebase’de yetkili alan adı olarak ekli değil, Google ile giriş burada çalışmaz.',
+  'auth/account-exists-with-different-credential':
+    'Bu e-posta adresiyle açılmış şifreli bir hesap zaten var. E-posta ve şifrenle giriş yap.',
+  'auth/operation-not-supported-in-this-environment':
+    'Google ile giriş bu tarayıcıda çalışmıyor. Chrome, Edge ya da Safari’de dene.',
+  'auth/web-storage-unsupported':
+    'Google ile giriş için tarayıcının çerez/depolama izni gerekiyor. Gizli sekmede değilsen tekrar dene.',
+};
+
 function mapAuthError(err: unknown): Error {
-  const code = (err as { code?: string })?.code || '';
+  const code = authErrorCode(err);
+  if (AUTH_ERROR_MESSAGES[code]) {
+    return new Error(AUTH_ERROR_MESSAGES[code]);
+  }
   if (code === 'auth/email-already-in-use') {
     return new Error('Bu e-posta veya kullanıcı adı zaten kayıtlı.');
   }
@@ -154,6 +196,168 @@ function mapAuthError(err: unknown): Error {
 interface StoredUserRecord extends PublicUser {
   slot?: string;
   invite_code?: string;
+}
+
+interface NewProfileInput {
+  username: string;
+  displayName: string;
+  /** Empty when the sign-in provider gave no address. */
+  email: string;
+  /** Already extracted invite code, or ''. */
+  inviteCode: string;
+}
+
+/**
+ * Writes the app profile (users/{uid}) for an account that just signed up. Email sign-up
+ * and a first Google sign-in both come through here, so they get the same record, the
+ * same slot handling and the same "first account becomes admin" rule. On failure the
+ * default-room slot it claimed is given back; the caller decides what to do with the
+ * auth account.
+ */
+async function createUserProfile(
+  fbUser: FirebaseAuthUser,
+  input: NewProfileInput,
+): Promise<PublicUser> {
+  const { rtdb } = getFirebaseServices();
+  let claimedDefaultSlot: string | null = null;
+  try {
+    const slotsSnap = await get(ref(rtdb, 'slots'));
+    const slotsData = (slotsSnap.val() as Record<string, string> | null) || {};
+    const isFirstEverUser = Object.keys(slotsData).length === 0;
+    const now = new Date().toISOString();
+
+    let role: 'admin' | 'member' = 'member';
+    let slotValue = '';
+
+    if (isFirstEverUser) {
+      await set(ref(rtdb, 'slots/1'), fbUser.uid);
+      claimedDefaultSlot = '1';
+      slotValue = '1';
+      role = 'admin';
+      const initialCode = input.inviteCode || generateInviteCode();
+      await set(ref(rtdb, 'config/inviteCode'), initialCode);
+      await set(ref(rtdb, `invites/${initialCode}`), {
+        roomId: DEFAULT_ROOM_ID,
+        created_by: fbUser.uid,
+      });
+    }
+
+    const userRecord: StoredUserRecord = {
+      id: fbUser.uid,
+      username: input.username.includes('@') ? input.username.split('@')[0] : input.username,
+      display_name: (input.displayName.trim() || input.username).slice(0, 32),
+      avatar_color: pickAvatarColor(input.username),
+      status: 'online',
+      role,
+      slot: slotValue,
+      ...(input.email ? { email: input.email } : {}),
+      ...(input.inviteCode ? { invite_code: input.inviteCode } : {}),
+      created_at: now,
+    };
+
+    await set(ref(rtdb, `users/${fbUser.uid}`), userRecord);
+
+    if (isFirstEverUser) {
+      await seedDefaultChannelsIfEmpty(now, DEFAULT_ROOM_ID);
+      await set(ref(rtdb, `userRooms/${fbUser.uid}/${DEFAULT_ROOM_ID}`), {
+        id: DEFAULT_ROOM_ID,
+        name: 'SquadVoice',
+        icon_color: '#5865F2',
+        role: 'admin',
+        joined_at: now,
+      } satisfies RoomSummary);
+    }
+
+    const { invite_code: _ic, ...publicUser } = userRecord;
+    return publicUser;
+  } catch (err) {
+    if (claimedDefaultSlot) {
+      await remove(ref(rtdb, `slots/${claimedDefaultSlot}`)).catch(() => {});
+    }
+    throw err;
+  }
+}
+
+/**
+ * The signed-in account's own profile, or null when it has none yet. The rules only let
+ * an account read users/ once its own record exists, so "permission denied" here means
+ * exactly that: no profile.
+ */
+async function readOwnProfile(uid: string): Promise<PublicUser | null> {
+  const { rtdb } = getFirebaseServices();
+  try {
+    const snap = await get(ref(rtdb, `users/${uid}`));
+    return snap.exists() ? (snap.val() as PublicUser) : null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    if (msg.includes('permission')) return null;
+    throw err;
+  }
+}
+
+/** Set while the page has gone to Google with a redirect, so the result is read on return. */
+const GOOGLE_REDIRECT_KEY = 'squadvoice_google_redirect';
+
+function markGoogleRedirect(pending: boolean): void {
+  try {
+    if (pending) sessionStorage.setItem(GOOGLE_REDIRECT_KEY, '1');
+    else sessionStorage.removeItem(GOOGLE_REDIRECT_KEY);
+  } catch {
+    // Storage blocked: the redirect result is then simply not picked up.
+  }
+}
+
+function googleRedirectPending(): boolean {
+  try {
+    return sessionStorage.getItem(GOOGLE_REDIRECT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** Errors that mean the person closed or replaced the Google window themselves. */
+const GOOGLE_CANCEL_CODES = new Set([
+  'auth/popup-closed-by-user',
+  'auth/cancelled-popup-request',
+  'auth/user-cancelled',
+]);
+
+/** The continue link was refused (its domain isn't on Firebase's authorized list). */
+const CONTINUE_URL_ERROR_CODES = new Set([
+  'auth/unauthorized-continue-uri',
+  'auth/invalid-continue-uri',
+  'auth/missing-continue-uri',
+]);
+
+export type GoogleSignInResult =
+  | { kind: 'signed-in'; user: PublicUser; created: boolean }
+  | { kind: 'cancelled' };
+
+/**
+ * Profile for an account that just came back from Google: the existing one, or a new one
+ * made the same way as an email sign-up. If that fails the account is signed out again,
+ * so it doesn't sit signed in without a profile.
+ */
+async function profileForGoogleUser(
+  fbUser: FirebaseAuthUser,
+): Promise<{ user: PublicUser; created: boolean }> {
+  const { auth } = getFirebaseServices();
+  try {
+    const existing = await readOwnProfile(fbUser.uid);
+    if (existing) return { user: existing, created: false };
+
+    const username = usernameFromGoogleProfile(fbUser.email, fbUser.displayName, fbUser.uid);
+    const user = await createUserProfile(fbUser, {
+      username,
+      displayName: fbUser.displayName?.trim() || username,
+      email: fbUser.email?.trim().toLowerCase() || '',
+      inviteCode: extractInviteCode(peekPendingInvite() ?? '') ?? '',
+    });
+    return { user, created: true };
+  } catch (err) {
+    await signOut(auth).catch(() => {});
+    throw mapAuthError(err);
+  }
 }
 
 interface RoomMetaRecord {
@@ -240,7 +444,7 @@ export const firebaseBackend = {
     password: string,
     inviteCode = '',
   ): Promise<PublicUser> {
-    const { auth, rtdb } = getFirebaseServices();
+    const { auth } = getFirebaseServices();
     const cleanUsername = username.trim();
     if (cleanUsername.length < 2 || cleanUsername.length > 24) {
       throw new Error('Kullanıcı adı 2 ile 24 karakter arasında olmalıdır.');
@@ -259,66 +463,62 @@ export const firebaseBackend = {
       throw mapAuthError(err);
     }
 
-    let claimedDefaultSlot: string | null = null;
     try {
-      const slotsSnap = await get(ref(rtdb, 'slots'));
-      const slotsData = (slotsSnap.val() as Record<string, string> | null) || {};
-      const isFirstEverUser = Object.keys(slotsData).length === 0;
-      const now = new Date().toISOString();
-
-      let role: 'admin' | 'member' = 'member';
-      let slotValue = '';
-
-      if (isFirstEverUser) {
-        await set(ref(rtdb, 'slots/1'), fbUser.uid);
-        claimedDefaultSlot = '1';
-        slotValue = '1';
-        role = 'admin';
-        const initialCode = extractedInvite || generateInviteCode();
-        await set(ref(rtdb, 'config/inviteCode'), initialCode);
-        await set(ref(rtdb, `invites/${initialCode}`), {
-          roomId: DEFAULT_ROOM_ID,
-          created_by: fbUser.uid,
-        });
-      }
-
-      const userRecord: StoredUserRecord = {
-        id: fbUser.uid,
-        username: cleanUsername.includes('@')
-          ? cleanUsername.split('@')[0]
-          : cleanUsername,
-        display_name: (displayName.trim() || cleanUsername).slice(0, 32),
-        avatar_color: pickAvatarColor(cleanUsername),
-        status: 'online',
-        role,
-        slot: slotValue,
+      return await createUserProfile(fbUser, {
+        username: cleanUsername,
+        displayName,
         email,
-        ...(extractedInvite ? { invite_code: extractedInvite } : {}),
-        created_at: now,
-      };
-
-      await set(ref(rtdb, `users/${fbUser.uid}`), userRecord);
-
-      if (isFirstEverUser) {
-        await seedDefaultChannelsIfEmpty(now, DEFAULT_ROOM_ID);
-        await set(ref(rtdb, `userRooms/${fbUser.uid}/${DEFAULT_ROOM_ID}`), {
-          id: DEFAULT_ROOM_ID,
-          name: 'SquadVoice',
-          icon_color: '#5865F2',
-          role: 'admin',
-          joined_at: now,
-        } satisfies RoomSummary);
-      }
-
-      const { invite_code: _ic, ...publicUser } = userRecord;
-      return publicUser;
+        inviteCode: extractedInvite,
+      });
     } catch (err) {
-      if (claimedDefaultSlot) {
-        await remove(ref(rtdb, `slots/${claimedDefaultSlot}`)).catch(() => {});
-      }
       await deleteUser(fbUser).catch(() => {});
       throw mapAuthError(err);
     }
+  },
+
+  /**
+   * Google sign-in for the web build. Uses a popup; if the browser blocks it, the page
+   * goes to Google instead and {@link completeGoogleRedirect} finishes on return (the
+   * returned promise then never settles, because the page is unloading).
+   */
+  async signInWithGoogle(): Promise<GoogleSignInResult> {
+    const { auth } = getFirebaseServices();
+    auth.languageCode = AUTH_LANGUAGE;
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+
+    let fbUser: FirebaseAuthUser;
+    try {
+      fbUser = (await signInWithPopup(auth, provider)).user;
+    } catch (err) {
+      const code = authErrorCode(err);
+      if (GOOGLE_CANCEL_CODES.has(code)) return { kind: 'cancelled' };
+      if (code !== 'auth/popup-blocked') throw mapAuthError(err);
+      markGoogleRedirect(true);
+      try {
+        return await signInWithRedirect(auth, provider);
+      } catch (redirectErr) {
+        markGoogleRedirect(false);
+        throw mapAuthError(redirectErr);
+      }
+    }
+    return { kind: 'signed-in', ...(await profileForGoogleUser(fbUser)) };
+  },
+
+  /** Finishes a Google sign-in that went through a redirect; null when none was started. */
+  async completeGoogleRedirect(): Promise<GoogleSignInResult | null> {
+    if (!googleRedirectPending()) return null;
+    markGoogleRedirect(false);
+    const { auth } = getFirebaseServices();
+    let fbUser: FirebaseAuthUser | null;
+    try {
+      fbUser = (await getRedirectResult(auth))?.user ?? null;
+    } catch (err) {
+      if (GOOGLE_CANCEL_CODES.has(authErrorCode(err))) return { kind: 'cancelled' };
+      throw mapAuthError(err);
+    }
+    if (!fbUser) return { kind: 'cancelled' };
+    return { kind: 'signed-in', ...(await profileForGoogleUser(fbUser)) };
   },
 
   async login(usernameOrEmail: string, password: string): Promise<PublicUser> {
@@ -592,8 +792,75 @@ export const firebaseBackend = {
   async resetPassword(emailInput: string): Promise<void> {
     const { auth } = getFirebaseServices();
     const email = validateEmail(emailInput);
+    if (isSyntheticEmail(email)) {
+      throw new Error(
+        'Bu hesap e-posta olmadan, sadece kullanıcı adıyla açılmış. Ona sıfırlama maili gönderilemiyor.',
+      );
+    }
+    // Without this the mail and Firebase's reset page come in English.
+    auth.languageCode = AUTH_LANGUAGE;
+    const continueUrl =
+      typeof window === 'undefined'
+        ? null
+        : resolveAuthContinueUrl(
+            window.location,
+            import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined,
+            isNativeAppRuntime(),
+          );
+
+    const send = async (withContinueLink: boolean) => {
+      try {
+        await sendPasswordResetEmail(
+          auth,
+          email,
+          withContinueLink && continueUrl
+            ? { url: continueUrl, handleCodeInApp: false }
+            : undefined,
+        );
+      } catch (err) {
+        if (authErrorCode(err) === 'auth/user-not-found') {
+          throw new Error('Bu e-posta adresiyle kayıtlı bir hesap bulunamadı.');
+        }
+        throw err;
+      }
+    };
+
     try {
-      await sendPasswordResetEmail(auth, email);
+      await send(true);
+    } catch (err) {
+      if (!continueUrl || !CONTINUE_URL_ERROR_CODES.has(authErrorCode(err))) {
+        throw mapAuthError(err);
+      }
+      // This site isn't on Firebase's authorized domains list. Send the mail without
+      // the "continue" button rather than not at all.
+      try {
+        await send(false);
+      } catch (retryErr) {
+        throw mapAuthError(retryErr);
+      }
+    }
+  },
+
+  /**
+   * Checks the code from a reset link that opened this app (instead of Firebase's own
+   * page) and returns the account's email.
+   */
+  async checkPasswordResetLink(oobCode: string): Promise<string> {
+    const { auth } = getFirebaseServices();
+    try {
+      return await verifyPasswordResetCode(auth, oobCode);
+    } catch (err) {
+      throw mapAuthError(err);
+    }
+  },
+
+  async finishPasswordReset(oobCode: string, newPassword: string): Promise<void> {
+    const { auth } = getFirebaseServices();
+    if (newPassword.length < 6) {
+      throw new Error('Yeni şifre en az 6 karakter olmalıdır.');
+    }
+    try {
+      await confirmPasswordReset(auth, oobCode, newPassword);
     } catch (err) {
       throw mapAuthError(err);
     }
