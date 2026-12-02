@@ -160,22 +160,21 @@ public class VoiceCallService extends Service {
     private void initMediaSession() {
         mediaSession = new MediaSession(this, "SquadVoiceCallSession");
         mediaSession.setCallback(new MediaSession.Callback() {
+            // Play / pause / stop belong to the video or music the user is playing:
+            // headset and Bluetooth buttons (and earbuds taken out) send them. They used to
+            // toggle the mic (stop hung up), so the mic switched off by itself while the user
+            // watched YouTube. The call is only controlled by its own Mute / Deafen / Hang up
+            // actions below; these do nothing (the session doesn't advertise them either).
             @Override
             public void onPlay() {
-                // Tapping Play/Pause on the Spotify-style Quick Settings / Lock Screen card
-                // toggles microphone mute while keeping the voice call active and connected.
-                VoiceCallPlugin.dispatchNotificationAction("toggleMute");
             }
 
             @Override
             public void onPause() {
-                VoiceCallPlugin.dispatchNotificationAction("toggleMute");
             }
 
             @Override
             public void onStop() {
-                VoiceCallPlugin.dispatchNotificationAction("hangup");
-                stopForegroundAndSelf();
             }
 
             @Override
@@ -214,11 +213,8 @@ public class VoiceCallService extends Service {
         }
         mediaSession.setMetadata(metaBuilder.build());
 
-        long supportedActions =
-            PlaybackState.ACTION_PLAY_PAUSE
-                | PlaybackState.ACTION_PLAY
-                | PlaybackState.ACTION_PAUSE
-                | PlaybackState.ACTION_STOP;
+        // No play / pause / stop: media buttons must reach the user's video, not the call
+        long supportedActions = 0L;
 
         int muteIcon = muted
             ? android.R.drawable.ic_lock_silent_mode_off

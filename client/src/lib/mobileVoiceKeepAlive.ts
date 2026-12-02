@@ -185,7 +185,8 @@ export interface MobileKeepAliveEnv {
  * Keeps mobile web / PWA / native Android voice calls alive on screen-lock & app-switch
  * and displays a Spotify-style MediaSession control card in the Lock Screen / Control Center /
  * Android Quick Settings shade:
- * 1. MediaSession lock-screen & pull-down media card (with Mute/Play-Pause & Hangup actions)
+ * 1. MediaSession lock-screen & pull-down media card (mic toggle & Hangup actions; play/pause
+ *    never touch the call, they belong to the user's video/music)
  *    backed by a 15-second inaudible (-47 dBFS 22 Hz) WAV loop so Chrome Android & iOS Safari
  *    grant full media focus and keep the audio/WebRTC pipeline alive.
  * 2. Native Android Foreground Service with MediaStyle + MediaSession + WakeLock + WifiLock.
@@ -407,27 +408,26 @@ export class MobileVoiceKeepAlive {
       }
     };
 
+    // Only the explicit call actions touch the call.
     trySet('togglemicrophone', () => {
       this.options?.onToggleMute();
     });
     trySet('hangup', () => {
       this.options?.onLeaveVoice();
     });
-    trySet('stop', () => {
-      this.options?.onLeaveVoice();
-    });
+    // Play / pause / stop are meant for whatever video or music is playing: AirPods send
+    // pause when taken out, headset buttons, keyboard media keys and the OS media card
+    // send them too. They used to toggle the mic (and stop left the channel), so the mic
+    // switched off by itself while the user watched a video. Now they only keep the call
+    // alive; handling them also stops the browser from pausing the call's own audio.
     trySet('play', () => {
       this.ensureKeepAlivePlaying();
-      if (this.options?.muted) {
-        this.options.onToggleMute();
-      }
       this.options?.onResumeCall();
     });
     trySet('pause', () => {
-      // On iOS Control Center / Android Media Shade, tapping Pause/Play acts as a quick
-      // microphone Mute toggle while keeping the keep-alive stream playing so the OS
-      // never freezes the tab or disconnects the voice call.
-      this.options?.onToggleMute();
+      this.ensureKeepAlivePlaying();
+    });
+    trySet('stop', () => {
       this.ensureKeepAlivePlaying();
     });
 

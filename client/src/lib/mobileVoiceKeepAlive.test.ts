@@ -150,19 +150,12 @@ describe('MobileVoiceKeepAlive', () => {
     expect(fakeAudio.play).toHaveBeenCalledTimes(1);
     expect(wakeLockRequests).toBe(1);
 
-    // Lock-screen Spotify-style Play/Pause & call actions work without pausing keep-alive audio
+    // The explicit call actions control the call
     handlers.get('togglemicrophone')?.();
     expect(onToggleMute).toHaveBeenCalledTimes(1);
 
-    handlers.get('pause')?.();
-    expect(onToggleMute).toHaveBeenCalledTimes(2);
-    expect(mediaSession.playbackState).toBe('playing');
-
     handlers.get('hangup')?.();
     expect(onLeaveVoice).toHaveBeenCalledTimes(1);
-
-    handlers.get('stop')?.();
-    expect(onLeaveVoice).toHaveBeenCalledTimes(2);
 
     // Mute sync updates MediaSession mic indicator
     keepAlive.setMuted(true);
@@ -178,6 +171,37 @@ describe('MobileVoiceKeepAlive', () => {
     expect(handlers.get('stop')).toBeNull();
     expect(fakeAudio.pause).toHaveBeenCalled();
     expect(wakeLockReleases).toBe(1);
+  });
+
+  it('media play/pause/stop (AirPods, headset buttons, media keys) never mute the mic or leave', async () => {
+    // These buttons are meant for the video the user is watching. They used to toggle
+    // the mic, so it switched off by itself, and "stop" left the channel.
+    const onToggleMute = vi.fn();
+    const onLeaveVoice = vi.fn();
+    const onResumeCall = vi.fn();
+    keepAlive.start({
+      channelName: 'Genel Ses',
+      serverName: 'SquadVoice',
+      muted: false,
+      onToggleMute,
+      onLeaveVoice,
+      onResumeCall,
+    });
+    await Promise.resolve();
+
+    for (const action of ['pause', 'play', 'pause', 'stop', 'play']) {
+      expect(handlers.get(action), `${action} is handled`).toBeTypeOf('function');
+      handlers.get(action)?.();
+    }
+
+    expect(onToggleMute).not.toHaveBeenCalled();
+    expect(onLeaveVoice).not.toHaveBeenCalled();
+    // The call itself keeps going (the browser's default would pause the call's audio)
+    expect(mediaSession.playbackState).toBe('playing');
+    expect(fakeAudio.pause).not.toHaveBeenCalled();
+    expect(keepAlive.isActive()).toBe(true);
+    // "Play" is still a cue to check the call is healthy
+    expect(onResumeCall).toHaveBeenCalled();
   });
 
   it('auto-resumes keep-alive audio if OS pauses it mid-call and recovers call on foreground resume', async () => {
