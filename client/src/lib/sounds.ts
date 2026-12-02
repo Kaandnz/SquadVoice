@@ -1,4 +1,5 @@
 import type { BuiltinSoundboardId, SoundboardId } from '../types/protocol';
+import { isAndroidAudioRuntime } from './platformAudio';
 
 export interface BuiltinSoundItem {
   id: BuiltinSoundboardId;
@@ -29,6 +30,8 @@ let cachedNoiseBuffer: AudioBuffer | null = null;
 let cachedReverbBuffer: AudioBuffer | null = null;
 let cachedWarmDriveCurve: Float32Array<ArrayBuffer> | null = null;
 const activeHtmlAudios = new Set<HTMLAudioElement>();
+/** Custom clips played through Web Audio (Android). */
+const activeClipSources = new Set<AudioBufferSourceNode>();
 let activeSoundboardMaster: GainNode | null = null;
 
 function getCtx(): AudioContext | null {
@@ -232,11 +235,48 @@ export function stopAllSoundboard() {
     }
     activeHtmlAudios.delete(el);
   }
+  for (const source of Array.from(activeClipSources)) {
+    try {
+      source.stop();
+    } catch {
+      // Already stopped
+    }
+    activeClipSources.delete(source);
+  }
 }
 
 /** Plays a custom uploaded audio clip (data URL or remote URL). */
 export function playCustomAudioClip(audioUrl: string, volume = 0.85) {
   if (typeof window === 'undefined' || !audioUrl) return;
+  if (isAndroidAudioRuntime()) {
+    // A friend's clip must not stop the video this user is watching: an <audio> element
+    // takes Android audio focus, Web Audio doesn't (see platformAudio.ts)
+    playClipThroughWebAudio(audioUrl, volume).catch(() => playClipThroughElement(audioUrl, volume));
+    return;
+  }
+  playClipThroughElement(audioUrl, volume);
+}
+
+async function playClipThroughWebAudio(audioUrl: string, volume: number) {
+  const ctx = getCtx();
+  if (!ctx) throw new Error('Web Audio unavailable');
+  const encoded = await (await fetch(audioUrl)).arrayBuffer();
+  const buffer = await ctx.decodeAudioData(encoded);
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  const gain = ctx.createGain();
+  gain.gain.value = Math.max(0, Math.min(1, volume));
+  source.connect(gain);
+  gain.connect(ctx.destination);
+  activeClipSources.add(source);
+  source.onended = () => {
+    activeClipSources.delete(source);
+    gain.disconnect();
+  };
+  source.start();
+}
+
+function playClipThroughElement(audioUrl: string, volume: number) {
   const el = new Audio(audioUrl);
   el.volume = Math.max(0, Math.min(1, volume));
   activeHtmlAudios.add(el);

@@ -30,6 +30,7 @@ import {
   type AiNoiseSuppressionMode,
 } from './noiseSuppression';
 import { createAiNoiseWorkletNode, type AiNoiseWorkletNode } from './noiseWorklet';
+import { isAndroidAudioRuntime } from './platformAudio';
 
 /** How often the mic level / noise gate is evaluated (ms). */
 const GATE_TICK_MS = 20;
@@ -55,6 +56,9 @@ interface RemoteScreenAudio {
   stream: MediaStream;
   trackId: string;
   audioEl: HTMLAudioElement;
+  /** Web Audio path used on Android instead of the (then muted) element. */
+  sourceNode: MediaStreamAudioSourceNode | null;
+  gainNode: GainNode | null;
 }
 
 export class AudioEngine {
@@ -119,6 +123,14 @@ export class AudioEngine {
   private onGateThreshold: ((meterPct: number) => void) | null = null;
   private lastReportedThresholdPct = -1;
 
+  /**
+   * Play remote voice and stream audio through Web Audio, keeping the media elements
+   * muted (they only keep the WebRTC stream flowing). Audible elements take Android
+   * audio focus and pause other apps; Web Audio doesn't, so friends stay audible next
+   * to a YouTube video instead of stopping it. On by default on Android only.
+   */
+  private readonly focuslessPlayback: boolean;
+
   constructor(callbacks: {
     onSpeakingChange: (speaking: boolean) => void;
     onMicLevel: (level: number) => void;
@@ -127,12 +139,20 @@ export class AudioEngine {
     onGateThreshold?: (meterPct: number) => void;
     /** Active runtime noise suppression mode, loading state, and fallback warnings. */
     onNoiseSuppressionStatus?: (status: NoiseSuppressionStatus) => void;
+    /** Override the platform default (Android: true) for focus-free playback. */
+    focuslessPlayback?: boolean;
   }) {
     this.onSpeakingChange = callbacks.onSpeakingChange;
     this.onMicLevel = callbacks.onMicLevel;
     this.onAutoplayBlocked = callbacks.onAutoplayBlocked;
     this.onGateThreshold = callbacks.onGateThreshold ?? null;
     this.onNoiseSuppressionStatus = callbacks.onNoiseSuppressionStatus ?? null;
+    this.focuslessPlayback = callbacks.focuslessPlayback ?? isAndroidAudioRuntime();
+  }
+
+  /** True when sound is played via Web Audio with muted elements (see focuslessPlayback). */
+  usesFocuslessPlayback(): boolean {
+    return this.focuslessPlayback;
   }
 
   private emitNoiseStatus(status: NoiseSuppressionStatus) {
@@ -149,6 +169,8 @@ export class AudioEngine {
       } catch {
         this.ctx = new AudioCtx();
       }
+      // With Web Audio playback a suspended context means silence: surface the unlock banner
+      this.ctx.addEventListener?.('statechange', () => this.checkAutoplayState());
     }
     return this.ctx;
   }
@@ -218,10 +240,14 @@ export class AudioEngine {
   }
 
   private checkAutoplayState() {
+    // Web Audio playback is silent while its context isn't running, even if the
+    // (muted) elements play
+    const ctxSilent =
+      this.focuslessPlayback && (!this.ctx || this.ctx.state !== 'running');
     let anyBlocked = false;
     for (const peer of this.remotePeers.values()) {
       const effective = this.deafened ? 0 : peer.volume;
-      if (effective > 0 && peer.audioEl.paused) {
+      if (effective > 0 && (peer.audioEl.paused || (ctxSilent && peer.gainNode))) {
         anyBlocked = true;
         break;
       }
@@ -229,7 +255,11 @@ export class AudioEngine {
     if (!anyBlocked && this.activeScreenUserId) {
       const screen = this.screenAudioPeers.get(this.activeScreenUserId);
       const effective = !this.deafened && !this.screenMuted ? this.screenVolume : 0;
-      if (screen && effective > 0 && screen.audioEl.paused) {
+      if (
+        screen &&
+        effective > 0 &&
+        (screen.audioEl.paused || (ctxSilent && screen.gainNode))
+      ) {
         anyBlocked = true;
       }
     }
@@ -1069,9 +1099,11 @@ export class AudioEngine {
 
   private applyPeerRouting(peer: RemotePeerAudio) {
     const effective = this.deafened ? 0 : peer.volume;
-    const useBoostGain = !IS_MOBILE && effective > 1.0;
+    // Web Audio: always on Android (no audio focus, see focuslessPlayback); elsewhere only
+    // to boost past 100 %, which an element's volume can't do
+    const useWebAudio = this.focuslessPlayback || (!IS_MOBILE && effective > 1.0);
 
-    if (useBoostGain) {
+    if (useWebAudio) {
       if (!peer.gainNode) {
         try {
           const ctx = this.ensureContext();
@@ -1098,10 +1130,15 @@ export class AudioEngine {
       }
 
       if (peer.gainNode) {
+        // The element only keeps the WebRTC stream flowing into the graph; muted it
+        // also doesn't take Android audio focus
         peer.audioEl.muted = true;
-        peer.gainNode.gain.value = effective * BOOST_LIMITER_MAKEUP;
+        // Undo the limiter's built-in makeup gain so 110 % on the slider is 110 %
+        // (multiplying here made boosted peers ~3.4 dB too loud)
+        peer.gainNode.gain.value = effective / BOOST_LIMITER_MAKEUP;
         return;
       }
+      // Web Audio unavailable: fall back to the element so the peer is still heard
     }
 
     this.disconnectBoostChain(peer);
@@ -1149,6 +1186,8 @@ export class AudioEngine {
       stream,
       trackId,
       audioEl,
+      sourceNode: null,
+      gainNode: null,
     };
 
     audioEl.onplaying = () => {
@@ -1181,6 +1220,7 @@ export class AudioEngine {
     if (onlyTrackId && existing.trackId !== onlyTrackId) return;
     existing.audioEl.onplaying = null;
     existing.audioEl.onpause = null;
+    this.disconnectScreenChain(existing);
     existing.audioEl.pause();
     existing.audioEl.srcObject = null;
     existing.audioEl.remove();
@@ -1220,8 +1260,42 @@ export class AudioEngine {
       this.activeScreenUserId === userId && !this.deafened && !this.screenMuted
         ? this.screenVolume
         : 0;
+
+    if (this.focuslessPlayback) {
+      // Same as voice: Web Audio plays it, the muted element doesn't take audio focus
+      if (!entry.gainNode) {
+        try {
+          const ctx = this.ensureContext();
+          entry.sourceNode = ctx.createMediaStreamSource(entry.stream);
+          entry.gainNode = ctx.createGain();
+          entry.sourceNode.connect(entry.gainNode);
+          entry.gainNode.connect(ctx.destination);
+        } catch {
+          this.disconnectScreenChain(entry);
+        }
+      }
+      if (entry.gainNode) {
+        entry.audioEl.muted = true;
+        entry.gainNode.gain.value = Math.max(0, Math.min(1, effective));
+        return;
+      }
+      // Web Audio unavailable: fall back to the element
+    }
+
     entry.audioEl.volume = Math.max(0, Math.min(1, effective));
     entry.audioEl.muted = effective === 0;
+  }
+
+  private disconnectScreenChain(entry: RemoteScreenAudio) {
+    for (const node of [entry.sourceNode, entry.gainNode]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+    entry.sourceNode = null;
+    entry.gainNode = null;
   }
 
   removePeer(userId: string) {

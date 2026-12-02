@@ -3,6 +3,7 @@ import {
   stopNativeVoiceService,
   updateNativeVoiceService,
 } from './nativeVoiceService';
+import { isAndroidAudioRuntime } from './platformAudio';
 
 export interface MobileKeepAliveStartOptions {
   channelName: string;
@@ -170,6 +171,14 @@ export interface MobileKeepAliveEnv {
   win?: Window;
   createAudio?: () => HTMLAudioElement;
   resumeDebounceMs?: number;
+  /**
+   * Play the inaudible carrier loop. Off on Android: there it exists only to win full
+   * audio focus, which pauses other apps, and re-playing it on every pause made a
+   * video the user watched next to the call (YouTube etc.) stop over and over. Android
+   * keeps the call alive without it (active mic capture + audible Web Audio in Chrome,
+   * the foreground service in the app).
+   */
+  audibleKeepAlive?: boolean;
 }
 
 /**
@@ -201,10 +210,13 @@ export class MobileVoiceKeepAlive {
   private readonly win: Window | undefined;
   private readonly createAudio: () => HTMLAudioElement;
   private readonly resumeDebounceMs: number;
+  private readonly audibleKeepAlive: boolean;
 
   constructor(env: MobileKeepAliveEnv = {}) {
     this.nav =
       env.nav ?? (typeof navigator !== 'undefined' ? (navigator as NavigatorWithMobileApis) : undefined);
+    this.audibleKeepAlive =
+      env.audibleKeepAlive ?? !isAndroidAudioRuntime(this.nav as { userAgent?: string } | undefined);
     this.doc = env.doc ?? (typeof document !== 'undefined' ? document : undefined);
     this.win = env.win ?? (typeof window !== 'undefined' ? window : undefined);
     this.createAudio =
@@ -449,7 +461,7 @@ export class MobileVoiceKeepAlive {
   }
 
   private ensureKeepAliveAudio(): void {
-    if (!this.doc) return;
+    if (!this.doc || !this.audibleKeepAlive) return;
     try {
       if (!this.audioEl) {
         const el = this.createAudio();

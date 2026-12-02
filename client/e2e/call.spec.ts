@@ -22,6 +22,9 @@ interface HarnessApi {
   peakMicLevel(): number;
   setSensitivity(mode: 'auto' | 'manual' | 'off', gateThresholdDb?: number): void;
   micTrackEnabled(): boolean | null;
+  playbackLevelDb(peerId: string): number | null;
+  playbackContextState(): string | null;
+  remoteElementsMuted(): boolean[];
   leave(): void;
 }
 
@@ -33,9 +36,14 @@ declare global {
 
 const CONNECTED = /^(connected|completed)$/;
 
-async function openPeer(context: BrowserContext, me: string, room: string): Promise<Page> {
+async function openPeer(
+  context: BrowserContext,
+  me: string,
+  room: string,
+  extraQuery = '',
+): Promise<Page> {
   const page = await context.newPage();
-  await page.goto(`/e2e/harness.html?me=${me}&room=${encodeURIComponent(room)}`);
+  await page.goto(`/e2e/harness.html?me=${me}&room=${encodeURIComponent(room)}${extraQuery}`);
   await expect(page).toHaveTitle(`harness:${me}:ready`);
   return page;
 }
@@ -80,6 +88,44 @@ test.describe('microphone test', () => {
 
     await alice.evaluate(() => window.sv.stopMicTest());
     expect(await alice.evaluate(() => window.sv.micTestRunning())).toBe(false);
+  });
+});
+
+test.describe('Android playback (no audio focus)', () => {
+  test('friends are heard through Web Audio while every media element stays muted', async ({
+    context,
+  }, info) => {
+    // Audible <audio> elements take Android audio focus and pause other apps (a YouTube
+    // video next to the call kept stopping). The Android path must still be audible.
+    const alice = await openPeer(context, 'alice', info.testId, '&focusless=1');
+    const bob = await openPeer(context, 'bob', info.testId);
+    await Promise.all([start(alice, ['bob']), start(bob, ['alice'])]);
+    await expectConnected(alice, 'bob');
+    await expectConnected(bob, 'alice');
+    await expectAudioFlowing(bob, 'alice');
+    // Chrome counts playout energy only for an audible element, so on the muted-element
+    // side check the packets and then the level that really reaches the speakers.
+    const before = await alice.evaluate(() => window.sv.inboundAudio('bob'));
+    await expect
+      .poll(
+        async () => (await alice.evaluate(() => window.sv.inboundAudio('bob'))).bytes - before.bytes,
+        { timeout: 20_000, message: 'packets from bob should keep arriving' },
+      )
+      .toBeGreaterThan(4_000);
+
+    expect(await alice.evaluate(() => window.sv.playbackContextState())).toBe('running');
+    // Bob's (fake mic) beep comes out of the speakers path, far above silence (-120 dBFS)…
+    await expect
+      .poll(() => alice.evaluate(() => window.sv.playbackLevelDb('bob')), {
+        timeout: 20_000,
+        intervals: [50],
+        message: 'Bob should be audible through the Web Audio output',
+      })
+      .toBeGreaterThan(-40);
+    // …while no element is audible, so Android has nothing to hand audio focus to
+    const muted = await alice.evaluate(() => window.sv.remoteElementsMuted());
+    expect(muted.length).toBeGreaterThan(0);
+    expect(muted.every(Boolean)).toBe(true);
   });
 });
 

@@ -57,7 +57,11 @@ const audio = new AudioEngine({
     peakMicLevel = Math.max(peakMicLevel, level);
   },
   onAutoplayBlocked: () => {},
+  // ?focusless=1 runs the Android playback path (Web Audio, muted elements) on desktop
+  focuslessPlayback: params.get('focusless') === '1',
 });
+
+const playbackTaps = new Map<string, AnalyserNode>();
 
 const mesh = new WebRtcMeshManager(audio, settings, {
   sendOffer: (to, sdp, screen, camera) => post({ kind: 'offer', from: me, to, sdp, screen, camera }),
@@ -165,6 +169,32 @@ const api = {
     audio.applySensitivity(settings);
   },
   micTrackEnabled: () => audio.getMicTrack()?.enabled ?? null,
+  /** dBFS RMS of what the Web Audio path sends to the speakers for this peer (null: no path). */
+  playbackLevelDb(peerId: string): number | null {
+    const peers = (audio as unknown as { remotePeers: Map<string, { gainNode: GainNode | null }> })
+      .remotePeers;
+    const gain = peers.get(peerId)?.gainNode;
+    if (!gain) return null;
+    let tap = playbackTaps.get(peerId);
+    if (!tap) {
+      tap = gain.context.createAnalyser();
+      tap.fftSize = 2048;
+      gain.connect(tap);
+      playbackTaps.set(peerId, tap);
+    }
+    const buf = new Float32Array(tap.fftSize);
+    tap.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (const s of buf) sum += s * s;
+    const rms = Math.sqrt(sum / buf.length);
+    return rms > 0 ? 20 * Math.log10(rms) : -120;
+  },
+  playbackContextState: () =>
+    (audio as unknown as { ctx: AudioContext | null }).ctx?.state ?? null,
+  remoteElementsMuted: () =>
+    Array.from(document.querySelectorAll<HTMLAudioElement>('#squadvoice-audio-host audio')).map(
+      (el) => el.muted,
+    ),
   peakMicLevel: () => peakMicLevel,
   leave() {
     mesh.closeAll();

@@ -212,6 +212,61 @@ describe('MobileVoiceKeepAlive', () => {
     expect(onResumeCall).toHaveBeenCalledTimes(1);
   });
 
+  it('on Android never plays the carrier, so it can\'t take audio focus from other apps', async () => {
+    // A YouTube video next to the call kept stopping: Android pauses other apps whenever
+    // an audible element plays, and the carrier was re-played on every pause.
+    const onResumeCall = vi.fn();
+    const androidKeepAlive = new MobileVoiceKeepAlive({
+      nav: {
+        mediaSession,
+        wakeLock: { request: vi.fn(async () => ({ released: false, release: async () => {} })) },
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131 Mobile',
+      } as never,
+      doc: document,
+      win: window,
+      createAudio: () => fakeAudio,
+      resumeDebounceMs: 200,
+    });
+
+    androidKeepAlive.primeKeepAliveAudio();
+    androidKeepAlive.start({
+      channelName: 'Genel Ses',
+      serverName: 'SquadVoice',
+      muted: false,
+      onToggleMute: vi.fn(),
+      onLeaveVoice: vi.fn(),
+      onResumeCall,
+    });
+    await Promise.resolve();
+
+    // Going to the background (the user opens YouTube) must not grab focus either
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    androidKeepAlive.ensureKeepAlivePlaying();
+    vi.advanceTimersByTime(1000);
+    expect(fakeAudio.play).not.toHaveBeenCalled();
+
+    // Coming back still recovers the call (mic, peers, Firebase)
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    vi.advanceTimersByTime(250);
+    expect(onResumeCall).toHaveBeenCalledTimes(1);
+
+    androidKeepAlive.stop();
+  });
+
+  it('detects Android from the user agent and keeps the carrier everywhere else', () => {
+    const ios = new MobileVoiceKeepAlive({
+      nav: { mediaSession, userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)' } as never,
+      doc: document,
+      win: window,
+      createAudio: () => fakeAudio,
+    });
+    ios.primeKeepAliveAudio();
+    expect(fakeAudio.play).toHaveBeenCalledTimes(1);
+    ios.stop();
+  });
+
   it('releases a late-resolving WakeLock if the user already left voice', async () => {
     let resolveSentinel!: (s: { released: boolean; release: () => Promise<void> }) => void;
     const lateRelease = vi.fn(async () => {});
