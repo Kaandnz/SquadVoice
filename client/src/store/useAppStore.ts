@@ -36,6 +36,35 @@ import { shouldReacquireMic } from '../lib/micDevices';
 import { mobileVoiceKeepAlive } from '../lib/mobileVoiceKeepAlive';
 import { classifyOwnVoiceEntry, isSignalFromVoiceSession } from '../lib/voiceSession';
 import { WebRtcMeshManager } from '../lib/webrtcMesh';
+import { CallDiagnostics, describePlatform, type PeerSummary } from '../lib/callDiagnostics';
+import {
+  CHAT_CLIP_RATE,
+  CHAT_CLIP_SECONDS,
+  CLIP_SECONDS,
+  CallClipRecorder,
+  DOWNLOAD_CLIP_RATE,
+  arrayBufferToBase64,
+  clipFileName,
+} from '../lib/callClip';
+import {
+  describePingTime,
+  newPingsToNotify,
+  parsePingTime,
+  type PingAnswer,
+  type SquadPing,
+} from '../lib/pings';
+import { isTauriRuntime } from '../lib/platform';
+import { startGamePresence } from '../lib/gamePresence';
+import {
+  buildOverlayState,
+  closeOverlayWindow,
+  onOverlayHello,
+  openOverlayWindow,
+  overlayStatesEqual,
+  publishOverlayState,
+  type OverlayState,
+} from '../lib/overlay';
+import { isNativeMobileRuntime } from '../lib/nativeVoiceService';
 import { SquadWsClient } from '../lib/ws';
 import type {
   AudioSettings,
@@ -79,6 +108,7 @@ const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   soundsEnabled: true,
   soundboardVolume: 0.85,
   desktopNotifications: false,
+  shareGameActivity: true,
 };
 
 function loadAudioSettings(): AudioSettings {
@@ -152,6 +182,19 @@ export interface AppState {
   remoteCameraStreams: Record<string, MediaStream>;
   lastSoundboard: SoundboardEvent | null;
   customSounds: CustomSoundItem[];
+  /** "Kim gelir?" pings of the active room (all recent ones; the UI filters active). */
+  pings: SquadPing[];
+  /** This device keeps the last 30 s of the call for clips. */
+  clipBufferOn: boolean;
+  /** The "who's talking" overlay window is open. */
+  overlayOpen: boolean;
+  toggleOverlay: () => Promise<void>;
+  toggleClipBuffer: () => Promise<void>;
+  /** Saves the last 30 s as a WAV file, or posts the last 15 s to the voice room's chat. */
+  saveClip: (target: 'download' | 'chat') => Promise<void>;
+  createPing: (title: string, timeInput: string) => Promise<void>;
+  respondToPing: (pingId: string, answer: PingAnswer) => Promise<void>;
+  deletePing: (pingId: string) => Promise<void>;
 
   toastError: string | null;
   /** Neutral notice (auto-dismissed), e.g. "Mikrofon değişti". */
@@ -219,6 +262,8 @@ export interface AppState {
   joinVoice: (channelId: string) => Promise<void>;
   leaveVoice: () => void;
   reconnectVoicePeers: () => void;
+  /** Sends the call diagnostics log (and the user's note) to the room's admins. */
+  sendProblemReport: (note: string) => Promise<void>;
   toggleMute: () => void;
   toggleDeafen: () => void;
   startCamera: () => Promise<void>;
@@ -265,6 +310,81 @@ let fbMessagesUnsub: (() => void) | null = null;
 let fbTypingUnsub: (() => void) | null = null;
 let fbReadReceiptsUnsub: (() => void) | null = null;
 let fbSoundboardUnsub: (() => void) | null = null;
+let fbPingsUnsub: (() => void) | null = null;
+let gamePresence: { stop: () => void } | null = null;
+let overlayStoreUnsub: (() => void) | null = null;
+let overlayHelloUnsub: (() => void) | null = null;
+let lastOverlayState: OverlayState | null = null;
+
+function currentOverlayState(): OverlayState {
+  const st = useAppStore.getState();
+  return buildOverlayState({
+    voiceMembers: st.voiceMembers,
+    activeVoiceChannelId: st.activeVoiceChannelId,
+    channels: st.channels,
+    selfId: st.user?.id ?? null,
+    selfSpeaking: st.speaking && !st.muted && !st.forceMuted,
+  });
+}
+
+function pushOverlayState(force = false) {
+  const next = currentOverlayState();
+  if (!force && overlayStatesEqual(lastOverlayState, next)) return;
+  lastOverlayState = next;
+  void publishOverlayState(next);
+}
+
+function stopOverlayBridge() {
+  overlayStoreUnsub?.();
+  overlayStoreUnsub = null;
+  overlayHelloUnsub?.();
+  overlayHelloUnsub = null;
+  lastOverlayState = null;
+}
+
+/** Desktop app only: keeps "X oynuyor" in our presence while the setting is on. */
+function syncGamePresence() {
+  const st = useAppStore.getState();
+  const want =
+    isTauriRuntime() &&
+    st.firebaseMode &&
+    Boolean(st.user && st.activeRoomId) &&
+    st.audioSettings.shareGameActivity !== false;
+  if (!want) {
+    gamePresence?.stop();
+    gamePresence = null;
+    return;
+  }
+  if (gamePresence) return;
+  const userId = st.user!.id;
+  gamePresence = startGamePresence({
+    listProcesses: async () => {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return invoke<string[]>('list_process_names');
+    },
+    publish: (activity) => firebaseBackend.setActivity(userId, activity).catch(() => {}),
+  });
+}
+/** Ping ids already shown or announced in this room session. */
+const seenPingIds = new Set<string>();
+
+function startPingWatch(myUserId: string) {
+  seenPingIds.clear();
+  let first = true;
+  fbPingsUnsub = firebaseBackend.subscribePings((pings) => {
+    useAppStore.setState({ pings });
+    // Whatever is there on arrival is not news; only pings created after that are
+    const fresh = first ? [] : newPingsToNotify(pings, seenPingIds, myUserId, Date.now());
+    first = false;
+    for (const p of pings) seenPingIds.add(p.id);
+    for (const p of fresh) {
+      const when = describePingTime(p.starts_at, new Date());
+      showInfo(`${p.created_by_name} soruyor: ${p.title} — ${when}. Kim gelir?`);
+      maybePlayUi('peer_join');
+      maybeNotifyDesktop(`Kim gelir? — ${p.title}`, `${p.created_by_name} · ${when}`);
+    }
+  });
+}
 const fbUnreadUnsubs = new Map<string, () => void>();
 const lastSeenMsgIds = new Map<string, string>();
 const lastWrittenReadIds = new Map<string, string>();
@@ -360,7 +480,9 @@ function ensureEngines() {
               screen_stream_id: screenStreamId,
               camera_stream_id: cameraStreamId,
             })
-            .catch(() => {});
+            .then((ok) => {
+              if (!ok) callDiagnostics.record('signal_failed', 'offer', targetUserId);
+            });
         } else {
           wsClient?.send({
             type: 'rtc_offer',
@@ -380,7 +502,9 @@ function ensureEngines() {
               from_user_id: state.user.id,
               sdp,
             })
-            .catch(() => {});
+            .then((ok) => {
+              if (!ok) callDiagnostics.record('signal_failed', 'answer', targetUserId);
+            });
         } else {
           wsClient?.send({
             type: 'rtc_answer',
@@ -398,7 +522,9 @@ function ensureEngines() {
               from_user_id: state.user.id,
               candidate,
             })
-            .catch(() => {});
+            .then((ok) => {
+              if (!ok) callDiagnostics.record('signal_failed', 'ice', targetUserId);
+            });
         } else {
           wsClient?.send({
             type: 'rtc_ice_candidate',
@@ -448,6 +574,13 @@ function ensureEngines() {
           return { peerStats, peerQualityHistory };
         });
       },
+      onEvent: (event) => {
+        if (event.type === 'connected' && typeof event.connectMs === 'number') {
+          callDiagnostics.recordConnectTime(event.connectMs, event.peer);
+        } else {
+          callDiagnostics.record(event.type, event.detail, event.peer);
+        }
+      },
     });
   }
 
@@ -494,6 +627,53 @@ function connectVoicePeers(channelId: string) {
     .map((m) => m.user_id);
   rtcMesh?.syncPeers(peers);
 }
+
+let clipRecorder: CallClipRecorder | null = null;
+let clipSyncTimer: number | null = null;
+let clipMicStream: MediaStream | null = null;
+
+/** Feeds the clip recorder whoever is audible right now (friends + own mic). */
+function syncClipStreams() {
+  if (!clipRecorder || !audioEngine) return;
+  const streams = audioEngine.getRemoteAudioStreams();
+  const mic = audioEngine.getMicTrack();
+  if (mic) {
+    if (clipMicStream?.getAudioTracks()[0] !== mic) clipMicStream = new MediaStream([mic]);
+    streams.set('__self', clipMicStream);
+  }
+  clipRecorder.setStreams(streams);
+}
+
+function stopClipBuffer() {
+  if (clipSyncTimer !== null) {
+    window.clearInterval(clipSyncTimer);
+    clipSyncTimer = null;
+  }
+  clipRecorder?.dispose();
+  clipRecorder = null;
+  clipMicStream = null;
+  const st = useAppStore.getState();
+  if (st.clipBufferOn) {
+    useAppStore.setState({ clipBufferOn: false });
+    if (st.firebaseMode && st.user && st.activeVoiceChannelId) {
+      firebaseBackend.updateVoiceState(st.user.id, { clip_buffer: false }).catch(() => {});
+    }
+  }
+}
+
+function triggerDownload(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+/** What this device's calls did lately; sent with "Sorun bildir". */
+export const callDiagnostics = new CallDiagnostics();
 
 let toastInfoTimer: number | null = null;
 
@@ -580,6 +760,7 @@ async function recoverCallAfterResume() {
 
 /** Tears down this device's call state and returns to a text channel if needed. */
 function leaveVoiceLocally(toast: string | null) {
+  stopClipBuffer();
   const st = useAppStore.getState();
   const prevVoiceId = st.activeVoiceChannelId;
   const shouldReturnToText = !st.activeDmUserId && st.activeTextChannelId === prevVoiceId;
@@ -867,6 +1048,12 @@ function stopFirebaseRoomListeners() {
     fbSoundboardUnsub();
     fbSoundboardUnsub = null;
   }
+  if (fbPingsUnsub) {
+    fbPingsUnsub();
+    fbPingsUnsub = null;
+  }
+  gamePresence?.stop();
+  gamePresence = null;
   if (fbSessionUnsub) {
     fbSessionUnsub();
     fbSessionUnsub = null;
@@ -925,8 +1112,14 @@ async function startFirebaseRoomSession(user: PublicUser, roomId: string) {
     onlineUsers: [],
     voiceMembers: [],
     customSounds: [],
+
+    pings: [],
     lastSoundboard: null,
   });
+
+  startPingWatch(scopedUser.id);
+  // After the room state is set below; deferred so activeRoomId is already in place
+  window.setTimeout(syncGamePresence, 0);
 
   fbSessionUnsub = firebaseBackend.startRealtimeSession(
     scopedUser,
@@ -1435,6 +1628,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   lastSoundboard: null,
   customSounds: [],
 
+  pings: [],
+  clipBufferOn: false,
+  overlayOpen: false,
+
   toastError: null,
   toastInfo: null,
   micTestActive: false,
@@ -1490,6 +1687,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             activeVoiceChannelId: null,
             readReceiptsByScope: {},
             customSounds: [],
+
+            pings: [],
           });
         }
       });
@@ -1676,6 +1875,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       typingUsers: [],
       readReceiptsByScope: {},
       customSounds: [],
+
+      pings: [],
       forceMuted: false,
       localScreenStream: null,
       remoteScreenStreams: {},
@@ -1756,6 +1957,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       onlineUsers: [],
       voiceMembers: [],
       customSounds: [],
+
+      pings: [],
       readReceiptsByScope: {},
       adminInviteCode: null,
     });
@@ -2025,6 +2228,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     await get().selectTextChannel(channelId);
     maybePlayUi('join');
+    callDiagnostics.record('join', channelId);
 
     const joinedState = get();
     const joinedChannel = joinedState.channels.find((c) => c.id === channelId);
@@ -2045,6 +2249,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   leaveVoice: () => {
+    callDiagnostics.record('leave');
+    stopClipBuffer();
     const s = get();
     const prevVoiceId = s.activeVoiceChannelId;
     const shouldReturnToText =
@@ -2097,7 +2303,117 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  createPing: async (title, timeInput) => {
+    const st = get();
+    if (!st.user || !st.firebaseMode) throw new Error('Önce bir odaya gir.');
+    const startsAt = timeInput.trim() ? parsePingTime(timeInput, new Date()) : Date.now();
+    if (startsAt === null) throw new Error('Saati SS:DD olarak yaz (ör. 21:30).');
+    await firebaseBackend.createPing(st.user, title, startsAt);
+  },
+
+  respondToPing: async (pingId, answer) => {
+    const st = get();
+    if (!st.user) return;
+    await firebaseBackend.respondToPing(pingId, st.user, answer);
+  },
+
+  deletePing: async (pingId) => {
+    await firebaseBackend.deletePing(pingId);
+  },
+
+  toggleClipBuffer: async () => {
+    const st = get();
+    if (st.clipBufferOn) {
+      stopClipBuffer();
+      return;
+    }
+    if (!st.activeVoiceChannelId) throw new Error('Klip için önce bir ses odasına gir.');
+    if (typeof AudioContext === 'undefined') throw new Error('Bu cihaz klip kaydını desteklemiyor.');
+    clipRecorder = new CallClipRecorder();
+    await clipRecorder.resume();
+    syncClipStreams();
+    clipSyncTimer = window.setInterval(syncClipStreams, 2000);
+    set({ clipBufferOn: true });
+    if (st.firebaseMode && st.user) {
+      firebaseBackend.updateVoiceState(st.user.id, { clip_buffer: true }).catch(() => {});
+    }
+    showInfo(`Klip açık: son ${CLIP_SECONDS} saniye bu cihazda tutuluyor (odadakiler görür).`);
+  },
+
+  saveClip: async (target) => {
+    const st = get();
+    if (!clipRecorder || !st.clipBufferOn) throw new Error('Önce klip kaydını aç.');
+    if (clipRecorder.ring.length < clipRecorder.sampleRate) {
+      throw new Error('Henüz kaydedecek kadar ses yok, birkaç saniye bekle.');
+    }
+    if (target === 'download') {
+      const { wav } = clipRecorder.takeWav(CLIP_SECONDS, DOWNLOAD_CLIP_RATE);
+      triggerDownload(new Blob([wav], { type: 'audio/wav' }), clipFileName(new Date()));
+      showInfo('Klip indirildi.');
+      return;
+    }
+    if (!st.user || !st.firebaseMode || !st.activeVoiceChannelId) {
+      throw new Error('Sohbete göndermek için çevrimiçi bir ses odasında olmalısın.');
+    }
+    const { wav, durationMs } = clipRecorder.takeWav(CHAT_CLIP_SECONDS, CHAT_CLIP_RATE);
+    const seconds = Math.round(durationMs / 1000);
+    await firebaseBackend.sendMessage(st.user, st.activeVoiceChannelId, '🎬 Klip', {
+      url: `data:audio/wav;base64,${arrayBufferToBase64(wav)}`,
+      name: `Klip (son ${seconds} sn)`,
+    });
+    showInfo('Klip oda sohbetine gönderildi.');
+  },
+
+  toggleOverlay: async () => {
+    if (get().overlayOpen) {
+      stopOverlayBridge();
+      set({ overlayOpen: false });
+      await closeOverlayWindow();
+      return;
+    }
+    const opened = await openOverlayWindow();
+    if (!opened) {
+      throw new Error('Overlay penceresi açılamadı (tarayıcı açılır pencereyi engelledi mi?).');
+    }
+    stopOverlayBridge();
+    overlayStoreUnsub = useAppStore.subscribe(() => pushOverlayState());
+    overlayHelloUnsub = await onOverlayHello(() => pushOverlayState(true));
+    set({ overlayOpen: true });
+    pushOverlayState(true);
+  },
+
+  sendProblemReport: async (note) => {
+    const st = get();
+    if (!st.user || !st.firebaseMode) {
+      throw new Error('Sorun bildirimi yalnızca çevrimiçi sunucu modunda çalışır.');
+    }
+    const names = new Map(st.voiceMembers.map((m) => [m.user_id, m.display_name]));
+    const peers: PeerSummary[] = Object.entries(st.peerStats).map(([peer, ps]) => ({
+      peer: names.get(peer) ?? peer,
+      iceState: ps.iceState,
+      rttMs: ps.rttMs,
+      packetLossPct: ps.packetLossPct,
+      usingRelay: ps.usingRelay,
+      hasAudioTrack: ps.hasAudioTrack,
+    }));
+    const report = callDiagnostics.buildReport({
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      userId: st.user.id,
+      displayName: st.user.display_name,
+      sessionId: firebaseBackend.sessionId(),
+      platform: describePlatform({
+        userAgent: typeof navigator === 'undefined' ? '' : navigator.userAgent,
+        isTauri: isTauriRuntime(),
+        isAndroidApp: isNativeMobileRuntime(),
+      }),
+      note,
+      peers,
+    });
+    await firebaseBackend.submitDiagnosticsReport(report);
+  },
+
   reconnectVoicePeers: () => {
+    callDiagnostics.record('note', 'manual reconnect button');
     const cur = get();
     if (cur.firebaseMode && Date.now() - iceServersResolvedAt > ICE_SERVERS_FRESH_MS) {
       void refreshIceServers(cur.turnConfig);
@@ -2332,6 +2648,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const prev = get().audioSettings;
     const next = mergeAudioSettings(prev, patch);
     localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(next));
+    if (patch.shareGameActivity !== undefined) window.setTimeout(syncGamePresence, 0);
     const inVoice = get().activeVoiceChannelId !== null;
     const testingMic = get().micTestActive;
     set((state) => ({

@@ -34,7 +34,7 @@ import {
   getNoiseSuppressionLabel,
   resolveNoiseSuppressionMode,
 } from '../lib/noiseSuppression';
-import { isNativeAppRuntime } from '../lib/platform';
+import { isNativeAppRuntime, isTauriRuntime } from '../lib/platform';
 import { playSoundboard, playUiSound } from '../lib/sounds';
 import { useAppStore } from '../store/useAppStore';
 import { useMicLevelStore } from '../store/useMicLevelStore';
@@ -45,6 +45,7 @@ import type {
   UserStatus,
 } from '../types/protocol';
 import { ConfirmButton } from './ConfirmButton';
+import { DiagnosticsReportsPanel } from './DiagnosticsReportsPanel';
 
 const MANUAL_MIN_DB = -80;
 const MANUAL_MAX_DB = -10;
@@ -173,7 +174,9 @@ export function SettingsModal({
   const [pwdBusy, setPwdBusy] = useState(false);
 
   // Admin sub-tab state
-  const [adminSubTab, setAdminSubTab] = useState<'general' | 'members' | 'turn'>('general');
+  const [adminSubTab, setAdminSubTab] = useState<'general' | 'members' | 'turn' | 'reports'>(
+    'general',
+  );
   const [nameInput, setNameInput] = useState(serverName);
   const [inviteInput, setInviteInput] = useState(adminInviteCode || '');
   const [clearChannelId, setClearChannelId] = useState('');
@@ -706,6 +709,22 @@ export function SettingsModal({
                       }}
                     />
                   </label>
+                  {isTauriRuntime() && (
+                    <label className="toggle-row">
+                      <div>
+                        <strong>Oynadığım oyunu göster</strong>
+                        <p>
+                          Masaüstü uygulaması bilinen bir oyun açıkken üye listesinde &quot;Valorant
+                          oynuyor&quot; gibi gösterir. Sadece oyunun adı paylaşılır.
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={audioSettings.shareGameActivity !== false}
+                        onChange={(e) => updateAudioSettings({ shareGameActivity: e.target.checked })}
+                      />
+                    </label>
+                  )}
                 </div>
 
                 <div className="diag-box" style={{ gap: 10 }}>
@@ -1041,10 +1060,21 @@ export function SettingsModal({
                   >
                     Mobil Ses (TURN)
                   </button>
+                  {firebaseMode && (
+                    <button
+                      type="button"
+                      className={adminSubTab === 'reports' ? 'active' : ''}
+                      onClick={() => setAdminSubTab('reports')}
+                    >
+                      Sorun Raporları
+                    </button>
+                  )}
                 </div>
 
                 {adminStatus && <div className="form-success">{adminStatus}</div>}
                 {adminErr && <div className="form-error">{adminErr}</div>}
+
+                {adminSubTab === 'reports' && firebaseMode && <DiagnosticsReportsPanel />}
 
                 {adminSubTab === 'general' && (
                   <>

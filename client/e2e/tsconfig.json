@@ -3,5 +3,12 @@
   "compilerOptions": {
     "types": []
   },
-  "include": ["./**/*.ts", "../playwright.config.ts"]
+  "include": [
+    "./**/*.ts",
+    "../playwright.config.ts",
+    "../e2e-emulator/**/*.ts",
+    "../playwright.emulator.config.ts",
+    "../rules-tests/**/*.ts",
+    "../vitest.rules.config.ts"
+  ]
 }

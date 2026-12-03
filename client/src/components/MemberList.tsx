@@ -1,4 +1,4 @@
-import { Crown, MessageCircle } from 'lucide-react';
+import { Crown, Gamepad2, MessageCircle } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import type { PublicUser, UserStatus } from '../types/protocol';
 
@@ -66,6 +66,11 @@ export function MemberList() {
               <Crown size={12} style={{ color: '#f0b232', flexShrink: 0 }} />
             )}
           </div>
+          {isOnline && member.activity && (
+            <div className="member-item-sub member-activity" title={member.activity}>
+              <Gamepad2 size={11} aria-hidden="true" /> {member.activity}
+            </div>
+          )}
           {member.custom_status && (
             <div className="member-item-sub">{member.custom_status}</div>
           )}

@@ -1,6 +1,6 @@
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
-import { getAuth, type Auth } from 'firebase/auth';
-import { getDatabase, type Database } from 'firebase/database';
+import { connectAuthEmulator, getAuth, type Auth } from 'firebase/auth';
+import { connectDatabaseEmulator, getDatabase, type Database } from 'firebase/database';
 import type { TurnConfig } from '../types/protocol';
 
 const firebaseConfig = {
@@ -194,10 +194,14 @@ export function getFirebaseServices(): {
   if (!isFirebaseEnabled()) {
     throw new Error('Firebase ortam değişkenleri ayarlanmamış.');
   }
-  const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-  return {
-    app,
-    auth: getAuth(app),
-    rtdb: getDatabase(app),
-  };
+  const fresh = getApps().length === 0;
+  const app = fresh ? initializeApp(firebaseConfig) : getApps()[0];
+  const auth = getAuth(app);
+  const rtdb = getDatabase(app);
+  if (fresh && import.meta.env.VITE_FIREBASE_EMULATOR === '1') {
+    // Local testing only (npm run dev:emulator): never talks to the real project
+    connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+    connectDatabaseEmulator(rtdb, '127.0.0.1', 9000);
+  }
+  return { app, auth, rtdb };
 }

@@ -11,9 +11,12 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Bug,
+  Clapperboard,
   ChevronDown,
   ChevronsUp,
   ChevronUp,
+  Download,
   Eye,
   EyeOff,
   HeadphoneOff,
@@ -27,9 +30,11 @@ import {
   MonitorOff,
   Music2,
   PhoneOff,
+  PictureInPicture2,
   Play,
   Plus,
   RefreshCw,
+  Send,
   Square,
   Trash2,
   Upload,
@@ -44,6 +49,7 @@ import {
 } from 'lucide-react';
 import { canUseDisplayMedia } from '../lib/platform';
 import { ConnectionDetails } from './ConnectionDetails';
+import { ProblemReportModal } from './ProblemReportModal';
 import {
   playSoundboard,
   readCustomAudioFile,
@@ -171,6 +177,11 @@ export function VoiceStage({ onOpenShareModal }: VoiceStageProps) {
     stopScreenShare,
     leaveVoice,
     reconnectVoicePeers,
+    clipBufferOn,
+    toggleClipBuffer,
+    overlayOpen,
+    toggleOverlay,
+    saveClip,
     playRoomSoundboard,
     addCustomSound,
     deleteCustomSound,
@@ -188,6 +199,19 @@ export function VoiceStage({ onOpenShareModal }: VoiceStageProps) {
   const [streamMuted, setStreamMuted] = useState(false);
   const [showSelfPreview, setShowSelfPreview] = useState(false);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
+  const [problemReportOpen, setProblemReportOpen] = useState(false);
+  const [clipBusy, setClipBusy] = useState(false);
+  const runVoiceAction = (action: () => Promise<void>) => {
+    if (clipBusy) return;
+    setClipBusy(true);
+    action()
+      .catch((err: unknown) => {
+        useAppStore.setState({
+          toastError: err instanceof Error ? err.message : 'İşlem başarısız oldu.',
+        });
+      })
+      .finally(() => setClipBusy(false));
+  };
   const [soundTab, setSoundTab] = useState<'all' | 'meme' | 'tepki' | 'efekt' | 'custom'>('all');
   const [addingSound, setAddingSound] = useState(false);
   const [newSoundLabel, setNewSoundLabel] = useState('');
@@ -996,6 +1020,74 @@ export function VoiceStage({ onOpenShareModal }: VoiceStageProps) {
 
           <button
             type="button"
+            className={`action-pill ${clipBufferOn ? 'primary' : ''}`}
+            onClick={() => runVoiceAction(toggleClipBuffer)}
+            aria-pressed={clipBufferOn}
+            title={
+              clipBufferOn
+                ? 'Klip kaydını kapat (son 30 sn silinir)'
+                : 'Klip kaydını aç: son 30 saniye bu cihazda tutulur, istediğinde kaydedersin'
+            }
+          >
+            <Clapperboard size={15} />
+            <span className="btn-label">Klip</span>
+          </button>
+          {clipBufferOn && (
+            <>
+              <button
+                type="button"
+                className="action-pill"
+                disabled={clipBusy}
+                onClick={() => runVoiceAction(() => saveClip('download'))}
+                title="Son 30 saniyeyi WAV dosyası olarak indir"
+              >
+                <Download size={14} />
+                <span className="btn-label">Kaydet</span>
+              </button>
+              {firebaseMode && (
+                <button
+                  type="button"
+                  className="action-pill"
+                  disabled={clipBusy}
+                  onClick={() => runVoiceAction(() => saveClip('chat'))}
+                  title="Son 15 saniyeyi oda sohbetine gönder"
+                >
+                  <Send size={14} />
+                  <span className="btn-label">Sohbete at</span>
+                </button>
+              )}
+            </>
+          )}
+
+          <button
+            type="button"
+            className={`action-pill ${overlayOpen ? 'primary' : ''}`}
+            onClick={() => runVoiceAction(toggleOverlay)}
+            aria-pressed={overlayOpen}
+            title={
+              overlayOpen
+                ? 'Overlay penceresini kapat'
+                : 'Oyunun üstünde kimin konuştuğunu gösteren küçük pencereyi aç'
+            }
+          >
+            <PictureInPicture2 size={14} />
+            <span className="btn-label">Overlay</span>
+          </button>
+
+          {firebaseMode && (
+            <button
+              type="button"
+              className="action-pill"
+              onClick={() => setProblemReportOpen(true)}
+              title="Sorun bildir (bağlantı kaydını yöneticilere gönder)"
+              aria-label="Sorun bildir"
+            >
+              <Bug size={14} />
+            </button>
+          )}
+
+          <button
+            type="button"
             className="action-pill danger"
             onClick={leaveVoice}
             title="Ses odasından ayrıl"
@@ -1588,6 +1680,15 @@ export function VoiceStage({ onOpenShareModal }: VoiceStageProps) {
                       <MicOff size={13} className="muted-icon" />
                     )}
                     {member.deafened && <HeadphoneOff size={13} className="muted-icon" />}
+                    {member.clip_buffer && (
+                      <span
+                        className="clip-indicator"
+                        title="Bu kişi son 30 saniyeyi klip için tutuyor"
+                        aria-label="Klip kaydı açık"
+                      >
+                        <Clapperboard size={12} />
+                      </span>
+                    )}
                     {!isSelf &&
                       (stats ? (
                         <button
@@ -1692,6 +1793,11 @@ export function VoiceStage({ onOpenShareModal }: VoiceStageProps) {
         <span className="voice-resize-grip" aria-hidden="true" />
       </div>
     )}
+    {problemReportOpen &&
+      createPortal(
+        <ProblemReportModal open onClose={() => setProblemReportOpen(false)} />,
+        document.body,
+      )}
     </>
   );
 }

@@ -8,6 +8,8 @@ export interface PublicUser {
   avatar_url?: string | null;
   status?: UserStatus;
   custom_status?: string | null;
+  /** Game the desktop app detected, e.g. "Valorant oynuyor" (presence only). */
+  activity?: string | null;
   role: 'admin' | 'member' | string;
   slot?: string;
   email?: string;
@@ -64,6 +66,8 @@ export interface VoiceMemberState {
   camera_on?: boolean;
   camera_stream_id?: string | null;
   speaking: boolean;
+  /** This member keeps the last 30 s of the call for clips (shown to everyone). */
+  clip_buffer?: boolean;
 }
 
 export type BuiltinSoundboardId =
@@ -167,6 +171,8 @@ export interface AudioSettings {
   soundsEnabled: boolean;
   soundboardVolume: number;
   desktopNotifications: boolean;
+  /** Desktop app: show the game you are playing to the room. Default on. */
+  shareGameActivity?: boolean;
 }
 
 export interface ScreenShareOptions {

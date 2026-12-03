@@ -138,6 +138,28 @@
         ".write": "auth != null && ($uid == auth.uid || root.child('users').child(auth.uid).child('role').val() == 'admin') && root.child('users').child(auth.uid).exists()"
       }
     },
+    "diagnostics": {
+      ".read": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'admin'",
+      ".indexOn": ["created_at"],
+      "$reportId": {
+        ".write": "auth != null && root.child('users').child(auth.uid).exists() && ((!data.exists() && newData.child('user_id').val() == auth.uid) || (data.exists() && !newData.exists() && root.child('users').child(auth.uid).child('role').val() == 'admin'))",
+        ".validate": "!newData.exists() || (newData.hasChildren(['id', 'created_at', 'user_id', 'display_name', 'platform', 'events']) && newData.child('id').val() == $reportId && newData.child('created_at').isString() && (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 500)) && newData.child('platform').val().length <= 120)"
+      }
+    },
+    "pings": {
+      ".read": "auth != null && root.child('users').child(auth.uid).exists()",
+      ".indexOn": ["created_at"],
+      "$pingId": {
+        ".write": "auth != null && root.child('users').child(auth.uid).exists() && ((!data.exists() && newData.child('created_by').val() == auth.uid) || (data.exists() && !newData.exists() && (data.child('created_by').val() == auth.uid || root.child('users').child(auth.uid).child('role').val() == 'admin')))",
+        ".validate": "!newData.exists() || (newData.hasChildren(['id', 'created_by', 'created_by_name', 'title', 'starts_at', 'created_at']) && newData.child('id').val() == $pingId && newData.child('title').isString() && newData.child('title').val().length >= 1 && newData.child('title').val().length <= 80 && newData.child('starts_at').isNumber() && newData.child('created_at').isNumber())",
+        "responses": {
+          "$uid": {
+            ".write": "auth != null && $uid == auth.uid && root.child('users').child(auth.uid).exists() && data.parent().parent().exists()",
+            ".validate": "!newData.exists() || (newData.hasChildren(['answer', 'name', 'at']) && (newData.child('answer').val() == 'yes' || newData.child('answer').val() == 'maybe' || newData.child('answer').val() == 'no') && newData.child('name').isString() && newData.child('name').val().length <= 32 && newData.child('at').isNumber())"
+          }
+        }
+      }
+    },
     "voice": {
       ".read": "auth != null && root.child('users').child(auth.uid).exists()",
       "$uid": {
@@ -156,7 +178,8 @@
         ".read": "auth != null && $targetUid == auth.uid",
         ".write": "auth != null && $targetUid == auth.uid && !newData.exists()",
         "$signalId": {
-          ".write": "auth != null && (($targetUid == auth.uid && !newData.exists()) || (root.child('users').child(auth.uid).exists() && newData.exists() && newData.child('from_user_id').val() == auth.uid && root.child('voice').child(auth.uid).child('channel_id').exists() && root.child('voice').child(auth.uid).child('channel_id').val() == root.child('voice').child($targetUid).child('channel_id').val()))"
+          ".write": "auth != null && (($targetUid == auth.uid && !newData.exists()) || (root.child('users').child(auth.uid).exists() && root.child('users').child($targetUid).exists() && newData.exists() && newData.child('from_user_id').val() == auth.uid))",
+          ".validate": "!newData.exists() || ((newData.child('kind').val() == 'offer' || newData.child('kind').val() == 'answer' || newData.child('kind').val() == 'ice') && (!newData.child('sdp').exists() || (newData.child('sdp').child('sdp').isString() && newData.child('sdp').child('sdp').val().length <= 60000)))"
         }
       }
     },
@@ -249,6 +272,28 @@
             ".write": "auth != null && ($uid == auth.uid || root.child('rooms').child($roomId).child('members').child(auth.uid).child('role').val() == 'admin') && root.child('rooms').child($roomId).child('members').child(auth.uid).exists()"
           }
         },
+        "diagnostics": {
+          ".read": "auth != null && root.child('rooms').child($roomId).child('members').child(auth.uid).child('role').val() == 'admin'",
+          ".indexOn": ["created_at"],
+          "$reportId": {
+            ".write": "auth != null && root.child('rooms').child($roomId).child('members').child(auth.uid).exists() && ((!data.exists() && newData.child('user_id').val() == auth.uid) || (data.exists() && !newData.exists() && root.child('rooms').child($roomId).child('members').child(auth.uid).child('role').val() == 'admin'))",
+            ".validate": "!newData.exists() || (newData.hasChildren(['id', 'created_at', 'user_id', 'display_name', 'platform', 'events']) && newData.child('id').val() == $reportId && newData.child('created_at').isString() && (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 500)) && newData.child('platform').val().length <= 120)"
+          }
+        },
+        "pings": {
+          ".read": "auth != null && root.child('rooms').child($roomId).child('members').child(auth.uid).exists()",
+          ".indexOn": ["created_at"],
+          "$pingId": {
+            ".write": "auth != null && root.child('rooms').child($roomId).child('members').child(auth.uid).exists() && ((!data.exists() && newData.child('created_by').val() == auth.uid) || (data.exists() && !newData.exists() && (data.child('created_by').val() == auth.uid || root.child('rooms').child($roomId).child('members').child(auth.uid).child('role').val() == 'admin')))",
+            ".validate": "!newData.exists() || (newData.hasChildren(['id', 'created_by', 'created_by_name', 'title', 'starts_at', 'created_at']) && newData.child('id').val() == $pingId && newData.child('title').isString() && newData.child('title').val().length >= 1 && newData.child('title').val().length <= 80 && newData.child('starts_at').isNumber() && newData.child('created_at').isNumber())",
+            "responses": {
+              "$uid": {
+                ".write": "auth != null && $uid == auth.uid && root.child('rooms').child($roomId).child('members').child(auth.uid).exists() && data.parent().parent().exists()",
+                ".validate": "!newData.exists() || (newData.hasChildren(['answer', 'name', 'at']) && (newData.child('answer').val() == 'yes' || newData.child('answer').val() == 'maybe' || newData.child('answer').val() == 'no') && newData.child('name').isString() && newData.child('name').val().length <= 32 && newData.child('at').isNumber())"
+              }
+            }
+          }
+        },
         "voice": {
           ".read": "auth != null && root.child('rooms').child($roomId).child('members').child(auth.uid).exists()",
           "$uid": {
@@ -267,7 +312,8 @@
             ".read": "auth != null && $targetUid == auth.uid",
             ".write": "auth != null && $targetUid == auth.uid && !newData.exists()",
             "$signalId": {
-              ".write": "auth != null && (($targetUid == auth.uid && !newData.exists()) || (root.child('rooms').child($roomId).child('members').child(auth.uid).exists() && newData.exists() && newData.child('from_user_id').val() == auth.uid && root.child('rooms').child($roomId).child('voice').child(auth.uid).child('channel_id').exists() && root.child('rooms').child($roomId).child('voice').child(auth.uid).child('channel_id').val() == root.child('rooms').child($roomId).child('voice').child($targetUid).child('channel_id').val()))"
+              ".write": "auth != null && (($targetUid == auth.uid && !newData.exists()) || (root.child('rooms').child($roomId).child('members').child(auth.uid).exists() && root.child('rooms').child($roomId).child('members').child($targetUid).exists() && newData.exists() && newData.child('from_user_id').val() == auth.uid))",
+              ".validate": "!newData.exists() || ((newData.child('kind').val() == 'offer' || newData.child('kind').val() == 'answer' || newData.child('kind').val() == 'ice') && (!newData.child('sdp').exists() || (newData.child('sdp').child('sdp').isString() && newData.child('sdp').child('sdp').val().length <= 60000)))"
             }
           }
         }

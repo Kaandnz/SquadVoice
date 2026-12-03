@@ -1,5 +1,5 @@
 import { AudioEngine } from '../src/lib/audioEngine';
-import { WebRtcMeshManager } from '../src/lib/webrtcMesh';
+import { WebRtcMeshManager, type MeshEvent } from '../src/lib/webrtcMesh';
 import type { AudioSettings, PeerStats } from '../src/types/protocol';
 
 /**
@@ -37,6 +37,7 @@ const settings: AudioSettings = {
 };
 
 let latestStats: Record<string, PeerStats> = {};
+const meshEvents: MeshEvent[] = [];
 const drop = { answer: 0, offer: 0 };
 const sent = { offer: 0, answer: 0, ice: 0 };
 /** Until these times (performance.now) every signal of that kind we send is lost. */
@@ -85,6 +86,9 @@ const mesh = new WebRtcMeshManager(
     onRemoteCameraStream: () => {},
     onStatsUpdate: (stats) => {
       latestStats = stats;
+    },
+    onEvent: (event) => {
+      meshEvents.push(event);
     },
   },
   // Peers leave the voice list at once unless a test asks for the app's grace period
@@ -169,6 +173,8 @@ const api = {
     return micSender(peerId)?.getParameters().encodings?.[0]?.priority ?? null;
   },
   stats: () => latestStats,
+  /** What the mesh reported to the call diagnostics log. */
+  events: () => meshEvents.slice(),
   sent: () => ({ ...sent }),
   dropNext(kind: 'offer' | 'answer', count = 1) {
     drop[kind] += count;

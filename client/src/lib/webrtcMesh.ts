@@ -5,6 +5,7 @@ import {
   startNativeAndroidScreenShare,
   stopNativeAndroidScreenShare,
 } from './nativeScreenShare';
+import type { CallEventType } from './callDiagnostics';
 import { findSelectedCandidatePair } from './rtcStats';
 import {
   isInitiatorPeer,
@@ -69,6 +70,8 @@ interface PeerEntry {
   leaveGraceTimer: number | null;
   connectTimer: number | null;
   iceNudgeTimer: number | null;
+  /** performance.now() when built; null once media first flowed. */
+  createdAt: number | null;
   /** SDP o= session id of the remote RTCPeerConnection we are negotiating with. */
   remoteSdpSessionId: string | null;
   queue: Promise<void>;
@@ -106,6 +109,16 @@ export interface MeshCallbacks {
   onRemoteScreenStream: (userId: string, stream: MediaStream | null) => void;
   onRemoteCameraStream: (userId: string, stream: MediaStream | null) => void;
   onStatsUpdate: (stats: Record<string, PeerStats>) => void;
+  /** What the connections did, for the call diagnostics log (optional). */
+  onEvent?: (event: MeshEvent) => void;
+}
+
+export interface MeshEvent {
+  type: CallEventType;
+  peer?: string;
+  detail?: string;
+  /** For 'connected': ms from building the connection to media flowing. */
+  connectMs?: number;
 }
 
 export class WebRtcMeshManager {
@@ -147,6 +160,14 @@ export class WebRtcMeshManager {
     this.audioSettings = audioSettings;
     this.callbacks = callbacks;
     this.peerLeaveGraceMs = options.peerLeaveGraceMs ?? PEER_LEAVE_GRACE_MS;
+  }
+
+  private emit(type: CallEventType, peer?: string, detail?: string, connectMs?: number) {
+    try {
+      this.callbacks.onEvent?.({ type, peer, detail, connectMs });
+    } catch {
+      // A diagnostics consumer must never break the call
+    }
   }
 
   configure(myUserId: string, iceServers: RTCIceServer[], audioSettings: AudioSettings) {
@@ -273,6 +294,11 @@ export class WebRtcMeshManager {
       if (this.peers.get(entry.userId) !== entry || isMediaConnected(entry.pc)) return;
       if (entry.leaveGraceTimer !== null) return; // they left; closing anyway
       this.connectFailures.set(entry.userId, failures + 1);
+      this.emit(
+        'rebuild',
+        entry.userId,
+        `not connected (ice ${entry.pc.iceConnectionState}, conn ${entry.pc.connectionState}, sig ${entry.pc.signalingState})`,
+      );
       console.warn('Peer connection did not come up, rebuilding:', entry.userId, {
         ice: entry.pc.iceConnectionState,
         connection: entry.pc.connectionState,
@@ -313,6 +339,7 @@ export class WebRtcMeshManager {
       const { pc } = entry;
       if (pc.signalingState !== 'have-local-offer' || !pc.localDescription) return;
       console.warn('No answer from peer, re-sending offer:', entry.userId);
+      this.emit('offer_resent', entry.userId, `attempt ${entry.offerResends + 1}`);
       this.callbacks.sendOffer(
         entry.userId,
         sanitizeRtcPayload({ type: pc.localDescription.type, sdp: pc.localDescription.sdp }),
@@ -493,6 +520,7 @@ export class WebRtcMeshManager {
       this.connectFailures.delete(id);
       // The other side still holds the old connection and doesn't know we rebuilt; offer
       // now so it sees our new session id and rebuilds too, rather than waiting.
+      this.emit('rebuild', id, 'manual reconnect');
       this.rebuildPeer(id);
     }
   }
@@ -608,6 +636,7 @@ export class WebRtcMeshManager {
       await this.setLocalWithOpusFallback(pc, offer);
       this.armOfferTimeout(entry);
       if (pc.localDescription) {
+        this.emit('offer_sent', entry.userId, pc.signalingState);
         this.callbacks.sendOffer(
           entry.userId,
           sanitizeRtcPayload({
@@ -644,6 +673,7 @@ export class WebRtcMeshManager {
       leaveGraceTimer: null,
       connectTimer: null,
       iceNudgeTimer: null,
+      createdAt: performance.now(),
       remoteSdpSessionId: null,
       queue: Promise.resolve(),
       makingOffer: false,
@@ -722,9 +752,13 @@ export class WebRtcMeshManager {
         this.closePeer(remoteUserId);
         return;
       }
+      this.emit('ice_state', remoteUserId, state);
       if (state === 'failed') {
         this.clearIceRestartTimer(entry);
-        if (typeof pc.restartIce === 'function') pc.restartIce();
+        if (typeof pc.restartIce === 'function') {
+          this.emit('ice_restart', remoteUserId, 'ice failed');
+          pc.restartIce();
+        }
       } else if (state === 'disconnected') {
         // Often a brief blip that heals itself; if it doesn't, restart ICE now instead of
         // sitting silent for the ~30s the browser takes to declare 'failed'.
@@ -736,6 +770,7 @@ export class WebRtcMeshManager {
               pc.iceConnectionState === 'disconnected' &&
               typeof pc.restartIce === 'function'
             ) {
+              this.emit('ice_restart', remoteUserId, 'disconnected too long');
               pc.restartIce();
             }
           }, ICE_DISCONNECT_GRACE_MS);
@@ -748,6 +783,7 @@ export class WebRtcMeshManager {
     };
 
     pc.onconnectionstatechange = () => {
+      this.emit('connection_state', remoteUserId, pc.connectionState);
       this.onMediaStateChange(entry);
     };
 
@@ -794,6 +830,7 @@ export class WebRtcMeshManager {
     };
 
     this.peers.set(remoteUserId, entry);
+    this.emit('peer_created', remoteUserId, isInitiator ? 'initiator' : 'follower');
     this.armConnectWatchdog(entry);
     if (isInitiator) {
       entry.iceNudgeTimer = window.setTimeout(() => {
@@ -806,6 +843,7 @@ export class WebRtcMeshManager {
           typeof pc.restartIce === 'function'
         ) {
           console.warn('Peer not connected yet, restarting ICE:', remoteUserId);
+          this.emit('ice_restart', remoteUserId, 'not connected after negotiation');
           pc.restartIce();
         }
       }, ICE_NUDGE_MS);
@@ -819,6 +857,11 @@ export class WebRtcMeshManager {
     if (isMediaConnected(pc)) {
       this.clearConnectTimer(entry);
       this.connectFailures.delete(entry.userId);
+      if (entry.createdAt !== null) {
+        const ms = performance.now() - entry.createdAt;
+        entry.createdAt = null;
+        this.emit('connected', entry.userId, `${Math.round(ms)} ms`, ms);
+      }
       return;
     }
     const state = typeof pc.connectionState === 'string' ? pc.connectionState : pc.iceConnectionState;
@@ -849,17 +892,20 @@ export class WebRtcMeshManager {
       // re-sent offer of it). Taking it onto a fresh connection can leave ICE "connected"
       // with a DTLS session that never comes up. Offer ours so they rebuild to match.
       console.warn('Ignoring offer from a closed connection of peer:', fromUserId);
+      this.emit('stale_signal_ignored', fromUserId, 'offer from closed connection');
       if (existing) this.offerNowIfIdle(existing);
       return;
     }
     if (this.isFromRebuiltRemote(existing, incomingSession)) {
       if (!this.takeRebuildToken(fromUserId)) {
         console.warn('Ignoring offer from another connection of peer (cooldown):', fromUserId);
+        this.emit('stale_signal_ignored', fromUserId, 'offer during rebuild cooldown');
         return;
       }
       // The remote threw its RTCPeerConnection away (refresh button, ICE servers changed,
       // page reload). Its new DTLS identity can't be renegotiated onto our old connection,
       // which is what left calls stuck on "Bağlantı Koptu"; start fresh to match it.
+      this.emit('rebuild', fromUserId, 'remote rebuilt (offer)');
       this.closePeer(fromUserId);
       existing = undefined;
     }
@@ -895,6 +941,7 @@ export class WebRtcMeshManager {
         await this.setLocalWithOpusFallback(pc, answer);
         this.applyMicSenderPriority(entry);
         if (pc.localDescription) {
+          this.emit('answer_sent', fromUserId);
           this.callbacks.sendAnswer(
             fromUserId,
             sanitizeRtcPayload({
@@ -917,6 +964,7 @@ export class WebRtcMeshManager {
     const incomingSession = sdpSessionId(description.sdp);
     if (this.isRetiredRemoteSession(fromUserId, incomingSession)) {
       console.warn('Ignoring answer from a closed connection of peer:', fromUserId);
+      this.emit('stale_signal_ignored', fromUserId, 'answer from closed connection');
       return;
     }
     if (this.isFromRebuiltRemote(entry, incomingSession)) {
@@ -924,10 +972,12 @@ export class WebRtcMeshManager {
       // Anything else is a stray duplicate (a second tab of that person answering too).
       if (entry.pc.signalingState !== 'have-local-offer' || !this.takeRebuildToken(fromUserId)) {
         console.warn('Ignoring answer from another connection of peer:', fromUserId);
+        this.emit('stale_signal_ignored', fromUserId, 'answer from another connection');
         return;
       }
       // A rebuilt remote answered our old connection's offer: rebuild ours as well and
       // offer straight away instead of waiting for the initiator/watchdog rules.
+      this.emit('rebuild', fromUserId, 'remote rebuilt (answer)');
       this.closePeer(fromUserId);
       const fresh = this.createPeer(fromUserId);
       this.offerNowIfIdle(fresh);
@@ -937,6 +987,7 @@ export class WebRtcMeshManager {
       if (entry.pc.signalingState !== 'have-local-offer') return;
       entry.hasNegotiated = true;
       await entry.pc.setRemoteDescription(description);
+      this.emit('answer_applied', fromUserId);
       this.clearOfferTimer(entry);
       entry.remoteSdpSessionId = incomingSession ?? entry.remoteSdpSessionId;
       this.applyMicSenderPriority(entry);
@@ -1175,6 +1226,7 @@ export class WebRtcMeshManager {
     entry.pc.oniceconnectionstatechange = null;
     entry.pc.onconnectionstatechange = null;
     entry.pc.ontrack = null;
+    this.emit('peer_closed', userId);
     entry.pc.close();
     this.peers.delete(userId);
     this.audioEngine.removePeer(userId);

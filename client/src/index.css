@@ -3510,3 +3510,268 @@ section.voice-stage.has-custom-height.has-stream
     background: rgba(255, 255, 255, 0.28);
   }
 }
+
+/* ---- Call diagnostics reports (admin panel) ---- */
+.diag-report-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.diag-report {
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  border-radius: 8px;
+  overflow: hidden;
+}
+.diag-report-head {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 10px 12px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.diag-report-head:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.diag-report-alarm {
+  font-size: 12px;
+  color: #f0b232;
+}
+.diag-report-note {
+  flex-basis: 100%;
+  font-size: 13px;
+  opacity: 0.85;
+}
+.diag-report-body {
+  padding: 0 12px 12px;
+}
+.diag-report-body pre {
+  max-height: 280px;
+  overflow: auto;
+  margin: 0 0 8px;
+  padding: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  background: rgba(0, 0, 0, 0.25);
+  border-radius: 6px;
+}
+
+/* ---- "Kim gelir?" pings ---- */
+.ping-bar {
+  padding: 8px 12px 0;
+}
+.ping-bar ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ping-card {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(88, 101, 242, 0.08);
+}
+.ping-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.ping-title {
+  font-size: 14px;
+}
+.ping-when,
+.ping-by {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.ping-card-head .icon-btn {
+  margin-left: auto;
+}
+.ping-answers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.ping-answer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.ping-answer:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+.ping-answer.active.yes {
+  background: rgba(35, 165, 90, 0.25);
+  border-color: #23a55a;
+}
+.ping-answer.active.maybe {
+  background: rgba(240, 178, 50, 0.22);
+  border-color: #f0b232;
+}
+.ping-answer.active.no {
+  background: rgba(237, 66, 69, 0.22);
+  border-color: #ed4245;
+}
+.ping-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+.ping-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+/* ---- Voice messages ---- */
+.message-audio {
+  display: block;
+  width: min(320px, 100%);
+  height: 40px;
+  margin-top: 6px;
+}
+.attachment-chip audio {
+  height: 34px;
+  max-width: 220px;
+}
+.attachment-chip.recording {
+  color: #ed4245;
+}
+.rec-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ed4245;
+  animation: rec-pulse 1s ease-in-out infinite;
+}
+.icon-btn.recording {
+  color: #ed4245;
+}
+@keyframes rec-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rec-dot {
+    animation: none;
+  }
+}
+
+/* ---- Clip indicator ---- */
+.clip-indicator {
+  display: inline-flex;
+  align-items: center;
+  color: #f0b232;
+}
+
+.member-activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #23a55a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- In-game overlay window (index.html?overlay=1) ---- */
+html.overlay-page,
+html.overlay-page body,
+html.overlay-page #root {
+  background: transparent !important;
+  min-height: 0;
+  overflow: hidden;
+}
+.overlay-root {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  font-size: 13px;
+  color: #fff;
+  user-select: none;
+}
+.overlay-channel {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  opacity: 0.85;
+}
+.overlay-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.overlay-member {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px 3px 3px;
+  border-radius: 999px;
+  background: rgba(17, 18, 20, 0.62);
+  max-width: 210px;
+}
+.overlay-member.speaking {
+  background: rgba(17, 18, 20, 0.82);
+  box-shadow: 0 0 0 2px #23a55a;
+}
+.overlay-avatar {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 700;
+}
+.overlay-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.overlay-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.overlay-member.speaking .overlay-name {
+  font-weight: 600;
+}
+.overlay-empty {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(17, 18, 20, 0.62);
+  font-size: 12px;
+}

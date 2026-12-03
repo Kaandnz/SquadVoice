@@ -641,6 +641,13 @@ export class AudioEngine {
     this.onMicLost = handler;
   }
 
+  /** Friends' voice streams currently playing, by user id (for the clip recorder). */
+  getRemoteAudioStreams(): Map<string, MediaStream> {
+    const out = new Map<string, MediaStream>();
+    for (const [userId, peer] of this.remotePeers) out.set(userId, peer.stream);
+    return out;
+  }
+
   /** The sent mic track, if any (reflects live mute/gate enabled state). */
   getMicTrack(): MediaStreamTrack | null {
     return this.micStream?.getAudioTracks()[0] ?? null;

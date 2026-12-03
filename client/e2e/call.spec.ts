@@ -17,6 +17,7 @@ interface HarnessApi {
   >;
   dropNext(kind: 'offer' | 'answer', count?: number): void;
   dropFor(ms: number, kinds?: Array<'offer' | 'answer' | 'ice'>): void;
+  events(): Array<{ type: string; peer?: string; detail?: string; connectMs?: number }>;
   reconnect(): void;
   rotateIceServers(): void;
   swapMic(): Promise<void>;
@@ -365,6 +366,35 @@ test.describe('voice call between two peers', () => {
       await expectAudioFlowing(bob, 'alice');
     });
   }
+
+  test('reports what the connection did to the diagnostics log', async ({ context }, info) => {
+    const { alice, bob } = await setupCall(context, info.testId);
+    await Promise.all([start(alice, ['bob']), start(bob, ['alice'])]);
+    await expectMediaConnected(alice, 'bob');
+    await expectMediaConnected(bob, 'alice');
+
+    await expect
+      .poll(async () => (await bob.evaluate(() => window.sv.events())).map((e) => e.type))
+      .toEqual(expect.arrayContaining(['peer_created', 'offer_sent', 'answer_applied', 'connected']));
+    const events = await alice.evaluate(() => window.sv.events());
+    expect(events.map((e) => e.type)).toEqual(
+      expect.arrayContaining(['peer_created', 'answer_sent', 'connected']),
+    );
+    const connected = events.find((e) => e.type === 'connected');
+    expect(connected?.peer).toBe('bob');
+    expect(connected?.connectMs).toBeGreaterThan(0);
+    expect(connected?.connectMs).toBeLessThan(15_000);
+
+    // A manual rebuild is recorded with its reason
+    await bob.evaluate(() => window.sv.reconnect());
+    await expect
+      .poll(async () =>
+        (await bob.evaluate(() => window.sv.events())).some(
+          (e) => e.type === 'rebuild' && e.detail === 'manual reconnect',
+        ),
+      )
+      .toBe(true);
+  });
 
   test('keeps the same connection through a short blip in the voice list', async ({
     context,

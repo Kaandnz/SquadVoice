@@ -8,6 +8,7 @@ import {
   Headphones,
   Link2,
   LogOut,
+  Megaphone,
   MessageSquare,
   Mic,
   MicOff,
@@ -27,6 +28,7 @@ import { useAppStore } from '../store/useAppStore';
 import type { SettingsTabId, UserStatus } from '../types/protocol';
 import { BrandLogo } from './BrandLogo';
 import { ConfirmButton } from './ConfirmButton';
+import { CreatePingModal } from './SquadPings';
 
 interface SidebarProps {
   mobileOpen: boolean;
@@ -90,6 +92,7 @@ export function Sidebar({
   const [editingChannelId, setEditingChannelId] = useState<string | null>(null);
   const [editingChannelName, setEditingChannelName] = useState('');
   const [copiedQuickInvite, setCopiedQuickInvite] = useState(false);
+  const [pingModalOpen, setPingModalOpen] = useState(false);
 
   const textChannels = channels.filter((c) => c.kind === 'text');
   const voiceChannels = channels.filter((c) => c.kind === 'voice');
@@ -225,6 +228,17 @@ export function Sidebar({
                 }}
               >
                 <Download size={16} />
+              </button>
+            )}
+            {firebaseMode && activeRoomId && (
+              <button
+                type="button"
+                className="icon-btn"
+                title="Kim gelir? (odaya oyun çağrısı yap)"
+                aria-label="Kim gelir?"
+                onClick={() => setPingModalOpen(true)}
+              >
+                <Megaphone size={16} />
               </button>
             )}
             {firebaseMode && activeRoomId && adminInviteCode && (
@@ -639,6 +653,7 @@ export function Sidebar({
         </div>
         </div>
       </aside>
+      <CreatePingModal open={pingModalOpen} onClose={() => setPingModalOpen(false)} />
     </>
   );
 }

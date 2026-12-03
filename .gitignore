@@ -42,3 +42,6 @@ cloudflare-turn-worker/.wrangler/
 *-firebase-adminsdk-*.json
 *service-account*.json
 *.pem
+
+# Firebase emulator logs
+client/*-debug.log

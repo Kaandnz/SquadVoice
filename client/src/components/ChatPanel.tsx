@@ -6,11 +6,13 @@ import {
   CornerUpLeft,
   Hash,
   ImagePlus,
+  Mic,
   Pencil,
   Pin,
   Search,
   Send,
   Smile,
+  Square,
   Trash2,
   Users,
   Volume2,
@@ -21,6 +23,13 @@ import { compressImageToDataUrl } from '../lib/imageCompress';
 import { parseMarkdown } from '../lib/markdown';
 import { resolveAssetUrl } from '../lib/platform';
 import { getReadersForMessage, mapLatestReadMessageByReader } from '../lib/readReceipts';
+import {
+  VoiceMessageRecorder,
+  canRecordVoiceMessages,
+  formatClipDuration,
+  isAudioAttachment,
+  voiceMessageName,
+} from '../lib/voiceMessage';
 import { useAppStore } from '../store/useAppStore';
 import type { Message, MessageReplyRef } from '../types/protocol';
 
@@ -122,6 +131,55 @@ export function ChatPanel() {
   const [zoomedImg, setZoomedImg] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const recorderRef = useRef<VoiceMessageRecorder | null>(null);
+  const [recordingMs, setRecordingMs] = useState<number | null>(null);
+  const voiceMessagesAvailable = useMemo(() => firebaseMode && canRecordVoiceMessages(), [firebaseMode]);
+
+  // Tick the recording timer; stop the mic if the chat goes away mid-recording
+  useEffect(() => {
+    if (recordingMs === null) return;
+    const id = window.setInterval(() => {
+      setRecordingMs(recorderRef.current?.elapsedMs() ?? null);
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [recordingMs === null]);
+  useEffect(() => () => recorderRef.current?.cancel(), []);
+
+  const stopVoiceRecording = async () => {
+    const rec = recorderRef.current;
+    if (!rec) return;
+    setRecordingMs(null);
+    try {
+      const clip = await rec.stop();
+      if (clip) setPendingAttachment({ url: clip.dataUrl, name: voiceMessageName(clip.durationMs) });
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Sesli mesaj kaydedilemedi.');
+    } finally {
+      recorderRef.current = null;
+    }
+  };
+
+  const startVoiceRecording = async () => {
+    setUploadError(null);
+    setPendingAttachment(null);
+    const rec = new VoiceMessageRecorder();
+    recorderRef.current = rec;
+    try {
+      await rec.start(() => void stopVoiceRecording());
+      setRecordingMs(0);
+    } catch (err) {
+      recorderRef.current = null;
+      setUploadError(
+        err instanceof Error ? `Mikrofon açılamadı: ${err.message}` : 'Mikrofon açılamadı.',
+      );
+    }
+  };
+
+  const cancelVoiceRecording = () => {
+    recorderRef.current?.cancel();
+    recorderRef.current = null;
+    setRecordingMs(null);
+  };
   const listRef = useRef<HTMLDivElement | null>(null);
   const listEndRef = useRef<HTMLDivElement | null>(null);
   const scrollHeightBeforeLoadRef = useRef<number | null>(null);
@@ -619,7 +677,16 @@ export function ChatPanel() {
                       )
                     )}
 
-                    {msg.attachment_url && (
+                    {msg.attachment_url && isAudioAttachment(msg.attachment_url) && (
+                      <audio
+                        className="message-audio"
+                        controls
+                        preload="metadata"
+                        src={msg.attachment_url}
+                        aria-label={msg.attachment_name || 'Sesli mesaj'}
+                      />
+                    )}
+                    {msg.attachment_url && !isAudioAttachment(msg.attachment_url) && (
                       <img
                         src={resolveAssetUrl(serverUrl, msg.attachment_url)}
                         alt={msg.attachment_name || 'Ek'}
@@ -711,7 +778,7 @@ export function ChatPanel() {
         </div>
       )}
 
-      {(replyTo || pendingAttachment || uploadError) && (
+      {(replyTo || pendingAttachment || uploadError || recordingMs !== null) && (
         <div className="attachment-preview-bar">
           {replyTo && (
             <div className="reply-compose-chip">
@@ -728,7 +795,45 @@ export function ChatPanel() {
               </button>
             </div>
           )}
-          {pendingAttachment && (
+          {recordingMs !== null && (
+            <div className="attachment-chip recording" role="status">
+              <span className="rec-dot" aria-hidden="true" />
+              <span>Kaydediliyor {formatClipDuration(recordingMs)} / 1:00</span>
+              <button
+                type="button"
+                className="icon-btn tiny"
+                title="Kaydı bitir"
+                aria-label="Kaydı bitir"
+                onClick={() => void stopVoiceRecording()}
+              >
+                <Square size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn tiny"
+                title="Kaydı iptal et"
+                aria-label="Kaydı iptal et"
+                onClick={cancelVoiceRecording}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+          {pendingAttachment && isAudioAttachment(pendingAttachment.url) && (
+            <div className="attachment-chip">
+              <audio controls src={pendingAttachment.url} aria-label={pendingAttachment.name} />
+              <span>{pendingAttachment.name}</span>
+              <button
+                type="button"
+                className="icon-btn tiny"
+                aria-label="Sesli mesajı sil"
+                onClick={() => setPendingAttachment(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+          {pendingAttachment && !isAudioAttachment(pendingAttachment.url) && (
             <div className="attachment-chip">
               <img
                 src={resolveAssetUrl(serverUrl, pendingAttachment.url)}
@@ -769,6 +874,20 @@ export function ChatPanel() {
         >
           <ImagePlus size={19} />
         </button>
+        {voiceMessagesAvailable && (
+          <button
+            type="button"
+            className={`icon-btn ${recordingMs !== null ? 'recording' : ''}`}
+            title={recordingMs !== null ? 'Kaydı bitir' : 'Sesli mesaj kaydet (en fazla 1 dk)'}
+            aria-label={recordingMs !== null ? 'Kaydı bitir' : 'Sesli mesaj kaydet'}
+            aria-pressed={recordingMs !== null}
+            onClick={() =>
+              void (recordingMs !== null ? stopVoiceRecording() : startVoiceRecording())
+            }
+          >
+            {recordingMs !== null ? <Square size={17} /> : <Mic size={19} />}
+          </button>
+        )}
         <input
           type="text"
           value={text}

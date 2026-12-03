@@ -57,6 +57,8 @@ import {
 } from './firebase';
 import { extractInviteCode, generateInviteCode, peekPendingInvite } from './invite';
 import { isNativeAppRuntime } from './platform';
+import type { DiagnosticsReport } from './callDiagnostics';
+import { PING_TITLE_MAX, type PingAnswer, type SquadPing } from './pings';
 import { sanitizeRtcPayload } from './sdp';
 
 const AVATAR_COLORS = [
@@ -1849,6 +1851,7 @@ export const firebaseBackend = {
         | 'camera_on'
         | 'camera_stream_id'
         | 'speaking'
+        | 'clip_buffer'
       >
     >,
   ): Promise<void> {
@@ -1887,14 +1890,108 @@ export const firebaseBackend = {
     return SESSION_ID;
   },
 
-  async sendRtcSignal(targetUserId: string, payload: RtcSignalPayload): Promise<void> {
+  /** Resolves false (never rejects) when the signal could not be written. */
+  async sendRtcSignal(targetUserId: string, payload: RtcSignalPayload): Promise<boolean> {
     const { rtdb } = getFirebaseServices();
     const sigRef = push(ref(rtdb, roomPath(`signals/${targetUserId}`, voiceOwnerRoomId)));
     try {
       await set(sigRef, sanitizeRtcPayload({ ...payload, session_id: SESSION_ID }));
+      return true;
     } catch (err) {
       console.warn('WebRTC signal send failed:', err);
+      return false;
     }
+  },
+
+  /** Sends a call diagnostics report to the room's admins. */
+  async submitDiagnosticsReport(report: DiagnosticsReport): Promise<void> {
+    const { rtdb } = getFirebaseServices();
+    await set(ref(rtdb, roomPath(`diagnostics/${report.id}`)), sanitizeRtcPayload(report));
+  },
+
+  /** Admins only (the rules refuse everyone else): the latest reports, newest first. */
+  subscribeDiagnosticsReports(
+    onReports: (reports: DiagnosticsReport[]) => void,
+    onError?: (err: Error) => void,
+    limit = 30,
+  ): () => void {
+    const { rtdb } = getFirebaseServices();
+    const q = query(ref(rtdb, roomPath('diagnostics')), orderByChild('created_at'), limitToLast(limit));
+    return onValue(
+      q,
+      (snap) => {
+        const raw = (snap.val() as Record<string, DiagnosticsReport> | null) || {};
+        onReports(
+          Object.values(raw)
+            .filter((r) => typeof r?.created_at === 'string')
+            .sort((a, b) => b.created_at.localeCompare(a.created_at)),
+        );
+      },
+      (err) => onError?.(err),
+    );
+  },
+
+  async deleteDiagnosticsReport(reportId: string): Promise<void> {
+    const { rtdb } = getFirebaseServices();
+    await remove(ref(rtdb, roomPath(`diagnostics/${reportId}`)));
+  },
+
+  /** "Valorant oynuyor" next to our name in the member list, or null to clear it. */
+  async setActivity(userId: string, activity: string | null): Promise<void> {
+    const { rtdb } = getFirebaseServices();
+    await update(ref(rtdb, roomPath(`presence/${userId}`)), {
+      activity: activity ? activity.slice(0, 48) : null,
+    });
+  },
+
+  /** "Kim gelir?": asks the room who is in for a session at startsAt. */
+  async createPing(user: PublicUser, titleInput: string, startsAt: number): Promise<SquadPing> {
+    const { rtdb } = getFirebaseServices();
+    const title = titleInput.trim().slice(0, PING_TITLE_MAX);
+    if (!title) throw new Error('Ne oynayacağınızı yaz (ör. "Valorant").');
+    const pingRef = push(ref(rtdb, roomPath('pings')));
+    const id = pingRef.key || crypto.randomUUID();
+    const now = Date.now();
+    const ping: SquadPing = {
+      id,
+      created_by: user.id,
+      created_by_name: user.display_name.slice(0, 32),
+      title,
+      starts_at: startsAt,
+      created_at: now,
+      // The creator is in by definition
+      responses: { [user.id]: { answer: 'yes', name: user.display_name.slice(0, 32), at: now } },
+    };
+    await set(pingRef, sanitizeRtcPayload(ping));
+    return ping;
+  },
+
+  async respondToPing(pingId: string, user: PublicUser, answer: PingAnswer): Promise<void> {
+    const { rtdb } = getFirebaseServices();
+    await set(ref(rtdb, roomPath(`pings/${pingId}/responses/${user.id}`)), {
+      answer,
+      name: user.display_name.slice(0, 32),
+      at: Date.now(),
+    });
+  },
+
+  async deletePing(pingId: string): Promise<void> {
+    const { rtdb } = getFirebaseServices();
+    await remove(ref(rtdb, roomPath(`pings/${pingId}`)));
+  },
+
+  /** The room's latest pings (newest 20; callers filter out the ones already over). */
+  subscribePings(onPings: (pings: SquadPing[]) => void): () => void {
+    const { rtdb } = getFirebaseServices();
+    const q = query(ref(rtdb, roomPath('pings')), orderByChild('created_at'), limitToLast(20));
+    return onValue(
+      q,
+      (snap) => {
+        const raw = (snap.val() as Record<string, SquadPing> | null) || {};
+        onPings(Object.values(raw).filter((p) => typeof p?.starts_at === 'number'));
+      },
+      () => onPings([]),
+    );
   },
 };
 

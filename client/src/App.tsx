@@ -6,6 +6,7 @@ import { ChatPanel } from './components/ChatPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MemberList } from './components/MemberList';
 import { OtherDeviceCallBanner } from './components/OtherDeviceCallBanner';
+import { SquadPingsBar } from './components/SquadPings';
 import { RoomHubModal } from './components/RoomHubModal';
 import { Sidebar } from './components/Sidebar';
 import { VoiceStage } from './components/VoiceStage';
@@ -166,6 +167,9 @@ export function App() {
           <>
             <ErrorBoundary area="Cihaz bildirimi">
               <OtherDeviceCallBanner />
+            </ErrorBoundary>
+            <ErrorBoundary area="Kim gelir?">
+              <SquadPingsBar />
             </ErrorBoundary>
             <ErrorBoundary area="Ses odası">
               <VoiceStage onOpenShareModal={() => setShareModalOpen(true)} />

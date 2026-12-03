@@ -1,12 +1,22 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "desktop-shortcuts",
-  "description": "Global Push-to-Talk shortcut permissions for desktop platforms",
-  "platforms": ["macOS", "windows", "linux"],
-  "windows": ["main"],
+  "description": "Desktop: global Push-to-Talk shortcut and the in-game overlay window",
+  "platforms": [
+    "macOS",
+    "windows",
+    "linux"
+  ],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "global-shortcut:allow-register",
     "global-shortcut:allow-unregister",
-    "global-shortcut:allow-is-registered"
+    "global-shortcut:allow-is-registered",
+    "core:webview:allow-create-webview-window",
+    "core:window:allow-set-ignore-cursor-events",
+    "core:window:allow-close",
+    "core:window:allow-destroy"
   ]
 }
