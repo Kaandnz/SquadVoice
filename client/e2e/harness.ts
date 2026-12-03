@@ -39,8 +39,19 @@ const settings: AudioSettings = {
 let latestStats: Record<string, PeerStats> = {};
 const drop = { answer: 0, offer: 0 };
 const sent = { offer: 0, answer: 0, ice: 0 };
+/** Until these times (performance.now) every signal of that kind we send is lost. */
+const dropUntil = { offer: 0, answer: 0, ice: 0 };
 
 function post(signal: Signal) {
+  if (performance.now() < dropUntil[signal.kind]) return;
+  if (signal.kind !== 'ice' && signal.sdp.sdp && performance.now() < dropUntil.ice) {
+    // Candidates already gathered ride inside the SDP; those are lost too
+    const sdp = signal.sdp.sdp
+      .split('\r\n')
+      .filter((line) => !line.startsWith('a=candidate:') && line !== 'a=end-of-candidates')
+      .join('\r\n');
+    signal = { ...signal, sdp: { ...signal.sdp, sdp } };
+  }
   if (signal.kind !== 'ice' && drop[signal.kind] > 0) {
     drop[signal.kind] -= 1;
     return;
@@ -63,16 +74,22 @@ const audio = new AudioEngine({
 
 const playbackTaps = new Map<string, AnalyserNode>();
 
-const mesh = new WebRtcMeshManager(audio, settings, {
-  sendOffer: (to, sdp, screen, camera) => post({ kind: 'offer', from: me, to, sdp, screen, camera }),
-  sendAnswer: (to, sdp) => post({ kind: 'answer', from: me, to, sdp }),
-  sendIceCandidate: (to, candidate) => post({ kind: 'ice', from: me, to, candidate }),
-  onRemoteScreenStream: () => {},
-  onRemoteCameraStream: () => {},
-  onStatsUpdate: (stats) => {
-    latestStats = stats;
+const mesh = new WebRtcMeshManager(
+  audio,
+  settings,
+  {
+    sendOffer: (to, sdp, screen, camera) => post({ kind: 'offer', from: me, to, sdp, screen, camera }),
+    sendAnswer: (to, sdp) => post({ kind: 'answer', from: me, to, sdp }),
+    sendIceCandidate: (to, candidate) => post({ kind: 'ice', from: me, to, candidate }),
+    onRemoteScreenStream: () => {},
+    onRemoteCameraStream: () => {},
+    onStatsUpdate: (stats) => {
+      latestStats = stats;
+    },
   },
-});
+  // Peers leave the voice list at once unless a test asks for the app's grace period
+  { peerLeaveGraceMs: Number(params.get('grace') ?? 0) },
+);
 
 bus.onmessage = (event: MessageEvent<Signal>) => {
   const signal = event.data;
@@ -119,6 +136,18 @@ const api = {
   iceState(peerId: string): string | null {
     return peerConnection(peerId)?.iceConnectionState ?? null;
   },
+  /** ICE + DTLS: only 'connected' means media can actually be decrypted. */
+  connectionState(peerId: string): string | null {
+    return peerConnection(peerId)?.connectionState ?? null;
+  },
+  /** Same as the voice member list changing (someone left, joined, or blinked out). */
+  syncPeers(peers: string[]) {
+    mesh.syncPeers(peers);
+  },
+  /** What a connection does by itself after a network change. */
+  restartIce(peerId: string) {
+    peerConnection(peerId)?.restartIce();
+  },
   async inboundAudio(peerId: string): Promise<{ bytes: number; energy: number }> {
     const pc = peerConnection(peerId);
     if (!pc) return { bytes: 0, energy: 0 };
@@ -143,6 +172,10 @@ const api = {
   sent: () => ({ ...sent }),
   dropNext(kind: 'offer' | 'answer', count = 1) {
     drop[kind] += count;
+  },
+  /** Loses these kinds of signal for a while (signaling server rejecting writes). */
+  dropFor(ms: number, kinds: Array<'offer' | 'answer' | 'ice'> = ['offer', 'answer', 'ice']) {
+    for (const kind of kinds) dropUntil[kind] = performance.now() + ms;
   },
   reconnect() {
     mesh.reconnectAllPeers();

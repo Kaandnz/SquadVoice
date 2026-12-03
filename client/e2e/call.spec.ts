@@ -5,6 +5,9 @@ interface HarnessApi {
   start(peers: string[]): Promise<void>;
   pcId(peerId: string): number | null;
   iceState(peerId: string): string | null;
+  connectionState(peerId: string): string | null;
+  syncPeers(peers: string[]): void;
+  restartIce(peerId: string): void;
   inboundAudio(peerId: string): Promise<{ bytes: number; energy: number }>;
   remoteAudioPlaying(): boolean;
   micPriority(peerId: string): string | null;
@@ -13,6 +16,7 @@ interface HarnessApi {
     { rttMs: number | null; packetLossPct: number | null; jitterMs: number | null; usingRelay: boolean }
   >;
   dropNext(kind: 'offer' | 'answer', count?: number): void;
+  dropFor(ms: number, kinds?: Array<'offer' | 'answer' | 'ice'>): void;
   reconnect(): void;
   rotateIceServers(): void;
   swapMic(): Promise<void>;
@@ -58,6 +62,13 @@ async function expectConnected(page: Page, peerId: string, timeout = 20_000) {
     .toMatch(CONNECTED);
 }
 
+/** ICE and DTLS are up: ICE alone can be 'connected' while no audio can be decrypted. */
+async function expectMediaConnected(page: Page, peerId: string, timeout = 25_000) {
+  await expect
+    .poll(() => page.evaluate((id) => window.sv.connectionState(id), peerId), { timeout })
+    .toBe('connected');
+}
+
 /** Audio is really arriving: bytes and decoded audio energy both keep growing. */
 async function expectAudioFlowing(page: Page, peerId: string) {
   const before = await page.evaluate((id) => window.sv.inboundAudio(id), peerId);
@@ -72,9 +83,10 @@ async function expectAudioFlowing(page: Page, peerId: string) {
     .toBe(true);
 }
 
-async function setupCall(context: BrowserContext, room: string) {
-  const alice = await openPeer(context, 'alice', room);
-  const bob = await openPeer(context, 'bob', room);
+/** graceMs: how long a peer that left the voice list is kept (the harness default is 0). */
+async function setupCall(context: BrowserContext, room: string, graceMs = 0) {
+  const alice = await openPeer(context, 'alice', room, `&grace=${graceMs}`);
+  const bob = await openPeer(context, 'bob', room, `&grace=${graceMs}`);
   return { alice, bob };
 }
 
@@ -273,6 +285,101 @@ test.describe('voice call between two peers', () => {
 
     await expectConnected(alice, 'bob', 40_000);
     await expectConnected(bob, 'alice', 40_000);
+    await expectAudioFlowing(alice, 'bob');
+    await expectAudioFlowing(bob, 'alice');
+  });
+
+  // 'bob' > 'alice': Bob is the initiator, Alice waits for his offer.
+  for (const side of ['alice', 'bob'] as const) {
+    test(`recovers when ${side} alone drops and re-creates the connection`, async ({
+      context,
+    }, info) => {
+      // What happens when the other person's voice entry blinks out (Wi-Fi blip, phone
+      // locked, app in the background) and comes back: only one side rebuilds.
+      const pages = await setupCall(context, info.testId);
+      const { alice, bob } = pages;
+      await Promise.all([start(alice, ['bob']), start(bob, ['alice'])]);
+      await expectMediaConnected(alice, 'bob');
+      await expectMediaConnected(bob, 'alice');
+
+      const other = side === 'alice' ? 'bob' : 'alice';
+      await pages[side].evaluate((o) => {
+        window.sv.syncPeers([]);
+        window.sv.syncPeers([o]);
+      }, other);
+
+      await expectMediaConnected(alice, 'bob');
+      await expectMediaConnected(bob, 'alice');
+      await expectAudioFlowing(alice, 'bob');
+      await expectAudioFlowing(bob, 'alice');
+    });
+  }
+
+  test('a late offer from the old connection does not hijack the rebuilt one', async ({
+    context,
+  }, info) => {
+    const { alice, bob } = await setupCall(context, info.testId);
+    await Promise.all([start(alice, ['bob']), start(bob, ['alice'])]);
+    await expectMediaConnected(alice, 'bob');
+    await expectMediaConnected(bob, 'alice');
+
+    // Alice rebuilds (she lost Bob for a moment). Before her new connection has offered,
+    // Bob's OLD connection sends an ICE-restart offer, as it does on any network change.
+    // Accepting it gives "ICE connected" but a DTLS session that can never come up:
+    // the call looks connected and nobody hears anything until someone rejoins.
+    await alice.evaluate(() => {
+      window.sv.syncPeers([]);
+      window.sv.syncPeers(['bob']);
+    });
+    await bob.evaluate(() => window.sv.restartIce('alice'));
+
+    await expectMediaConnected(alice, 'bob');
+    await expectMediaConnected(bob, 'alice');
+    await expectAudioFlowing(alice, 'bob');
+    await expectAudioFlowing(bob, 'alice');
+  });
+
+  // Offer and answer get through but every ICE candidate is lost (in the app: Firebase
+  // rejects the writes while one side's voice entry is briefly missing). A lost answer was
+  // re-sent; lost candidates never were, so the call sat on "Bağlanıyor…" with no audio
+  // until someone left and rejoined.
+  for (const { lossMs, fix } of [
+    { lossMs: 4_000, fix: 'ICE restart' },
+    { lossMs: 9_000, fix: 'rebuild' },
+  ] as const) {
+    test(`lost ICE candidates on joining are recovered by ${fix}`, async ({ context }, info) => {
+      const { alice, bob } = await setupCall(context, info.testId);
+      for (const page of [alice, bob]) {
+        await page.evaluate((ms) => window.sv.dropFor(ms, ['ice']), lossMs);
+      }
+      await Promise.all([start(alice, ['bob']), start(bob, ['alice'])]);
+      const bobPc = await bob.evaluate(() => window.sv.pcId('alice'));
+      await bob.waitForTimeout(3_000);
+      expect(await bob.evaluate(() => window.sv.connectionState('alice'))).not.toBe('connected');
+
+      await expectMediaConnected(alice, 'bob', 45_000);
+      await expectMediaConnected(bob, 'alice', 45_000);
+      const rebuilt = (await bob.evaluate(() => window.sv.pcId('alice'))) !== bobPc;
+      expect(rebuilt).toBe(fix === 'rebuild');
+      await expectAudioFlowing(alice, 'bob');
+      await expectAudioFlowing(bob, 'alice');
+    });
+  }
+
+  test('keeps the same connection through a short blip in the voice list', async ({
+    context,
+  }, info) => {
+    const { alice, bob } = await setupCall(context, info.testId, 5_000);
+    await Promise.all([start(alice, ['bob']), start(bob, ['alice'])]);
+    await expectMediaConnected(alice, 'bob');
+    await expectMediaConnected(bob, 'alice');
+
+    const alicePc = await alice.evaluate(() => window.sv.pcId('bob'));
+    await alice.evaluate(() => window.sv.syncPeers([]));
+    await alice.waitForTimeout(1_000);
+    await alice.evaluate(() => window.sv.syncPeers(['bob']));
+
+    expect(await alice.evaluate(() => window.sv.pcId('bob'))).toBe(alicePc);
     await expectAudioFlowing(alice, 'bob');
     await expectAudioFlowing(bob, 'alice');
   });

@@ -3,6 +3,7 @@ import { api } from '../lib/api';
 import { AudioEngine } from '../lib/audioEngine';
 import { mergeAudioSettings } from '../lib/noiseSuppression';
 import {
+  buildIceServers,
   dmPairId,
   getStaticIceServers,
   isFirebaseEnabled,
@@ -455,6 +456,43 @@ function ensureEngines() {
       useAppStore.setState({ wsStatus });
     });
   }
+}
+
+/** When TURN credentials were last fetched successfully (they are valid for 24h). */
+let iceServersResolvedAt = 0;
+const ICE_SERVERS_FRESH_MS = 6 * 60 * 60 * 1000;
+let iceServersRefresh: Promise<void> | null = null;
+
+/** Fetches TURN credentials and swaps them into live calls; one request at a time. */
+function refreshIceServers(turnConfig: TurnConfig | null): Promise<void> {
+  if (iceServersRefresh) return iceServersRefresh;
+  iceServersRefresh = resolveIceServers(turnConfig, () => firebaseBackend.getIdToken())
+    .then((built) => {
+      // resolveIceServers falls back to the static list when the worker fails; only a
+      // longer list (or no worker at all) means we really hold fresh credentials
+      const hasWorker = Boolean(
+        turnConfig?.workerUrl?.trim() || import.meta.env.VITE_TURN_WORKER_URL?.trim(),
+      );
+      if (!hasWorker || built.iceServers.length > buildIceServers(turnConfig).iceServers.length) {
+        iceServersResolvedAt = Date.now();
+      }
+      useAppStore.setState({ iceServers: built.iceServers, turnEnabled: built.turnEnabled });
+      rtcMesh?.updateIceServers(built.iceServers);
+    })
+    .catch(() => {})
+    .finally(() => {
+      iceServersRefresh = null;
+    });
+  return iceServersRefresh;
+}
+
+/** Brings the call's connections in line with who is in the voice room right now. */
+function connectVoicePeers(channelId: string) {
+  const peers = useAppStore
+    .getState()
+    .voiceMembers.filter((m) => m.channel_id === channelId)
+    .map((m) => m.user_id);
+  rtcMesh?.syncPeers(peers);
 }
 
 let toastInfoTimer: number | null = null;
@@ -918,15 +956,7 @@ async function startFirebaseRoomSession(user: PublicUser, roomId: string) {
       onCustomSounds: (customSounds) => useAppStore.setState({ customSounds }),
       onTurnConfig: (turnConfig) => {
         useAppStore.setState({ turnConfig });
-        resolveIceServers(turnConfig, () => firebaseBackend.getIdToken())
-          .then((built) => {
-            useAppStore.setState({
-              iceServers: built.iceServers,
-              turnEnabled: built.turnEnabled,
-            });
-            rtcMesh?.updateIceServers(built.iceServers);
-          })
-          .catch(() => {});
+        void refreshIceServers(turnConfig);
       },
       onKicked: () => {
         const st = useAppStore.getState();
@@ -1958,11 +1988,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (state.firebaseMode) {
-      const built = await resolveIceServers(state.turnConfig, () =>
-        firebaseBackend.getIdToken(),
-      );
-      set({ iceServers: built.iceServers, turnEnabled: built.turnEnabled });
-      rtcMesh?.updateIceServers(built.iceServers);
+      // TURN credentials last 24h and were fetched at login; waiting for a fresh set on
+      // every join (three requests behind the worker) only delayed the call. Refresh in
+      // the background unless they are old or missing.
+      const refreshTurn = refreshIceServers(state.turnConfig);
+      if (Date.now() - iceServersResolvedAt > ICE_SERVERS_FRESH_MS) {
+        await refreshTurn;
+      }
 
       await firebaseBackend.joinVoice(state.user, channelId, {
         muted: state.muted,
@@ -1975,6 +2007,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       prevVoicePeerIds.clear();
       set({ activeVoiceChannelId: channelId, forceMuted: false });
       syncMicTransmission();
+      // Connect now rather than after the chat below has loaded
+      connectVoicePeers(channelId);
       subscribeFirebaseSoundboard(channelId);
     } else {
       set({ activeVoiceChannelId: channelId, forceMuted: false });
@@ -2007,10 +2041,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       },
     });
 
-    const peers = joinedState.voiceMembers
-      .filter((m) => m.channel_id === channelId)
-      .map((m) => m.user_id);
-    rtcMesh?.syncPeers(peers);
+    connectVoicePeers(channelId);
   },
 
   leaveVoice: () => {
@@ -2067,6 +2098,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   reconnectVoicePeers: () => {
+    const cur = get();
+    if (cur.firebaseMode && Date.now() - iceServersResolvedAt > ICE_SERVERS_FRESH_MS) {
+      void refreshIceServers(cur.turnConfig);
+    }
     audioEngine?.unlockAudio().catch(() => {});
     rtcMesh?.reconnectAllPeers();
   },

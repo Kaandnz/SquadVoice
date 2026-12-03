@@ -22,12 +22,39 @@ const ICE_DISCONNECT_GRACE_MS = 4000;
  */
 const PEER_LEAVE_GRACE_MS = 6000;
 /** How long we wait for an answer before sending the same offer again (doubles each time). */
-const OFFER_ANSWER_TIMEOUT_MS = 8000;
+const OFFER_ANSWER_TIMEOUT_MS = 5000;
 const OFFER_ANSWER_TIMEOUT_MAX_MS = 60_000;
 /** Shortest window used for bitrate / packet-loss figures. */
 const MIN_STATS_WINDOW_MS = 1500;
 /** At most one "remote rebuilt, rebuild ours" per peer in this window. */
 const REBUILD_COOLDOWN_MS = 5000;
+/**
+ * A connection that isn't carrying media (ICE + DTLS up) this long after it was built,
+ * or after it dropped, is thrown away and built again. The initiator goes first; the
+ * other side waits longer so both don't rebuild at once. Doubles per failure up to max.
+ */
+const CONNECT_TIMEOUT_MS = 12_000;
+const CONNECT_TIMEOUT_FOLLOWER_EXTRA_MS = 6_000;
+const CONNECT_TIMEOUT_MAX_MS = 60_000;
+/**
+ * Before that, the initiator restarts ICE once if negotiation finished but nothing
+ * connected: it re-gathers and re-sends candidates both ways, which is all a call needs
+ * when only candidates got lost, and is much quicker than a full rebuild.
+ */
+const ICE_NUDGE_MS = 5_000;
+/** Remote connection ids remembered per peer after we closed our side of them. */
+const RETIRED_SESSIONS_PER_PEER = 8;
+
+export interface MeshOptions {
+  /** Overrides PEER_LEAVE_GRACE_MS; 0 closes a peer as soon as it leaves the list. */
+  peerLeaveGraceMs?: number;
+}
+
+function isMediaConnected(pc: RTCPeerConnection): boolean {
+  // connectionState covers DTLS too; ICE can be 'connected' while no audio can be decrypted
+  if (typeof pc.connectionState === 'string') return pc.connectionState === 'connected';
+  return pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed';
+}
 
 interface PeerEntry {
   userId: string;
@@ -40,6 +67,8 @@ interface PeerEntry {
   iceRestartTimer: number | null;
   offerTimer: number | null;
   leaveGraceTimer: number | null;
+  connectTimer: number | null;
+  iceNudgeTimer: number | null;
   /** SDP o= session id of the remote RTCPeerConnection we are negotiating with. */
   remoteSdpSessionId: string | null;
   queue: Promise<void>;
@@ -94,6 +123,16 @@ export class WebRtcMeshManager {
   private statsInFlight = false;
   private statsRerunRequested = false;
   private lastRebuildAt = new Map<string, number>();
+  /** Connections in a row that never came up, per peer; drives the rebuild backoff. */
+  private connectFailures = new Map<string, number>();
+  /**
+   * SDP session ids of remote connections we have closed our side of, per peer. Such a
+   * remote connection was paired with ours (DTLS identity, ICE credentials), so it can't
+   * serve a new connection of ours: its late offers (ICE restarts, re-sends) are ignored
+   * and the remote is made to rebuild instead.
+   */
+  private retiredRemoteSessions = new Map<string, string[]>();
+  private peerLeaveGraceMs: number;
 
   private audioEngine: AudioEngine;
   private callbacks: MeshCallbacks;
@@ -102,10 +141,12 @@ export class WebRtcMeshManager {
     audioEngine: AudioEngine,
     audioSettings: AudioSettings,
     callbacks: MeshCallbacks,
+    options: MeshOptions = {},
   ) {
     this.audioEngine = audioEngine;
     this.audioSettings = audioSettings;
     this.callbacks = callbacks;
+    this.peerLeaveGraceMs = options.peerLeaveGraceMs ?? PEER_LEAVE_GRACE_MS;
   }
 
   configure(myUserId: string, iceServers: RTCIceServer[], audioSettings: AudioSettings) {
@@ -186,6 +227,67 @@ export class WebRtcMeshManager {
       window.clearTimeout(entry.offerTimer);
       entry.offerTimer = null;
     }
+  }
+
+  private clearConnectTimer(entry: PeerEntry) {
+    if (entry.connectTimer !== null) {
+      window.clearTimeout(entry.connectTimer);
+      entry.connectTimer = null;
+    }
+    if (entry.iceNudgeTimer !== null) {
+      window.clearTimeout(entry.iceNudgeTimer);
+      entry.iceNudgeTimer = null;
+    }
+  }
+
+  private retireRemoteSession(userId: string, session: string | null) {
+    if (!session) return;
+    const list = this.retiredRemoteSessions.get(userId) ?? [];
+    if (list.includes(session)) return;
+    list.push(session);
+    if (list.length > RETIRED_SESSIONS_PER_PEER) list.shift();
+    this.retiredRemoteSessions.set(userId, list);
+  }
+
+  private isRetiredRemoteSession(userId: string, session: string | null): boolean {
+    return Boolean(session && this.retiredRemoteSessions.get(userId)?.includes(session));
+  }
+
+  /**
+   * Last line of defence against a call that stays silent: if this connection isn't
+   * carrying media in time, build a new one and offer it. Whatever got lost on the way
+   * (ICE candidates the signaling server rejected, an offer the remote dropped, a DTLS
+   * handshake that never finished) is then negotiated again from scratch; the remote
+   * sees our new session id and rebuilds to match. Before this only leaving and
+   * rejoining the room got such a call going.
+   */
+  private armConnectWatchdog(entry: PeerEntry) {
+    if (entry.connectTimer !== null) window.clearTimeout(entry.connectTimer);
+    const failures = this.connectFailures.get(entry.userId) ?? 0;
+    const base = entry.isInitiator
+      ? CONNECT_TIMEOUT_MS
+      : CONNECT_TIMEOUT_MS + CONNECT_TIMEOUT_FOLLOWER_EXTRA_MS;
+    const delay = Math.min(base * 2 ** failures, CONNECT_TIMEOUT_MAX_MS);
+    entry.connectTimer = window.setTimeout(() => {
+      entry.connectTimer = null;
+      if (this.peers.get(entry.userId) !== entry || isMediaConnected(entry.pc)) return;
+      if (entry.leaveGraceTimer !== null) return; // they left; closing anyway
+      this.connectFailures.set(entry.userId, failures + 1);
+      console.warn('Peer connection did not come up, rebuilding:', entry.userId, {
+        ice: entry.pc.iceConnectionState,
+        connection: entry.pc.connectionState,
+        signaling: entry.pc.signalingState,
+      });
+      this.rebuildPeer(entry.userId);
+    }, delay);
+  }
+
+  /** Replaces our connection to this peer with a fresh one and offers it right away. */
+  private rebuildPeer(userId: string) {
+    this.closePeer(userId);
+    const fresh = this.createPeer(userId);
+    this.offerNowIfIdle(fresh);
+    this.updateStatsTimer();
   }
 
   /**
@@ -346,14 +448,15 @@ export class WebRtcMeshManager {
       const conn = entry.pc.connectionState;
       const stillFlowing =
         (ice === 'connected' || ice === 'completed') && conn !== 'closed' && conn !== 'failed';
-      if (stillFlowing) {
+      if (stillFlowing && this.peerLeaveGraceMs > 0) {
         if (entry.leaveGraceTimer === null) {
           entry.leaveGraceTimer = window.setTimeout(() => {
             entry.leaveGraceTimer = null;
             if (this.peers.get(existingId) === entry) {
               this.closePeer(existingId);
+              this.updateStatsTimer();
             }
-          }, PEER_LEAVE_GRACE_MS);
+          }, this.peerLeaveGraceMs);
         }
       } else {
         this.closePeer(existingId);
@@ -366,6 +469,10 @@ export class WebRtcMeshManager {
       }
     }
 
+    this.updateStatsTimer();
+  }
+
+  private updateStatsTimer() {
     if (this.peers.size > 0 && this.statsTimer === null) {
       this.statsTimer = window.setInterval(() => {
         this.collectStats().catch(() => {});
@@ -378,16 +485,15 @@ export class WebRtcMeshManager {
   }
 
   reconnectAllPeers() {
-    const ids = Array.from(this.peers.keys());
+    // Peers that already left are just waiting out their grace period; leave them be
+    const ids = Array.from(this.peers.entries())
+      .filter(([, entry]) => entry.leaveGraceTimer === null)
+      .map(([id]) => id);
     for (const id of ids) {
-      this.closePeer(id);
-    }
-    this.syncPeers(ids);
-    // The other side still holds the old connection and doesn't know we rebuilt; offer now
-    // so it sees our new session id and rebuilds too, rather than waiting on the watchdog.
-    for (const id of ids) {
-      const entry = this.peers.get(id);
-      if (entry) this.offerNowIfIdle(entry);
+      this.connectFailures.delete(id);
+      // The other side still holds the old connection and doesn't know we rebuilt; offer
+      // now so it sees our new session id and rebuilds too, rather than waiting.
+      this.rebuildPeer(id);
     }
   }
 
@@ -536,6 +642,8 @@ export class WebRtcMeshManager {
       iceRestartTimer: null,
       offerTimer: null,
       leaveGraceTimer: null,
+      connectTimer: null,
+      iceNudgeTimer: null,
       remoteSdpSessionId: null,
       queue: Promise.resolve(),
       makingOffer: false,
@@ -635,7 +743,12 @@ export class WebRtcMeshManager {
       } else {
         this.clearIceRestartTimer(entry);
       }
+      if (typeof pc.connectionState !== 'string') this.onMediaStateChange(entry);
       this.collectStats().catch(() => {});
+    };
+
+    pc.onconnectionstatechange = () => {
+      this.onMediaStateChange(entry);
     };
 
     pc.ontrack = (event) => {
@@ -681,7 +794,39 @@ export class WebRtcMeshManager {
     };
 
     this.peers.set(remoteUserId, entry);
+    this.armConnectWatchdog(entry);
+    if (isInitiator) {
+      entry.iceNudgeTimer = window.setTimeout(() => {
+        entry.iceNudgeTimer = null;
+        if (
+          this.peers.get(remoteUserId) === entry &&
+          !isMediaConnected(pc) &&
+          pc.signalingState === 'stable' &&
+          pc.remoteDescription &&
+          typeof pc.restartIce === 'function'
+        ) {
+          console.warn('Peer not connected yet, restarting ICE:', remoteUserId);
+          pc.restartIce();
+        }
+      }, ICE_NUDGE_MS);
+    }
     return entry;
+  }
+
+  private onMediaStateChange(entry: PeerEntry) {
+    if (this.peers.get(entry.userId) !== entry) return;
+    const { pc } = entry;
+    if (isMediaConnected(pc)) {
+      this.clearConnectTimer(entry);
+      this.connectFailures.delete(entry.userId);
+      return;
+    }
+    const state = typeof pc.connectionState === 'string' ? pc.connectionState : pc.iceConnectionState;
+    // A call that was up and dropped: ICE restart gets the first chance (see the ICE
+    // handler); if it hasn't helped by the time the watchdog fires, rebuild.
+    if ((state === 'disconnected' || state === 'failed') && entry.connectTimer === null) {
+      this.armConnectWatchdog(entry);
+    }
   }
 
   async handleOffer(
@@ -699,6 +844,14 @@ export class WebRtcMeshManager {
 
     const incomingSession = sdpSessionId(description.sdp);
     let existing = this.peers.get(fromUserId);
+    if (this.isRetiredRemoteSession(fromUserId, incomingSession)) {
+      // Their connection that was paired with one we already closed (an ICE restart or a
+      // re-sent offer of it). Taking it onto a fresh connection can leave ICE "connected"
+      // with a DTLS session that never comes up. Offer ours so they rebuild to match.
+      console.warn('Ignoring offer from a closed connection of peer:', fromUserId);
+      if (existing) this.offerNowIfIdle(existing);
+      return;
+    }
     if (this.isFromRebuiltRemote(existing, incomingSession)) {
       if (!this.takeRebuildToken(fromUserId)) {
         console.warn('Ignoring offer from another connection of peer (cooldown):', fromUserId);
@@ -762,6 +915,10 @@ export class WebRtcMeshManager {
     const entry = this.peers.get(fromUserId);
     if (!entry) return;
     const incomingSession = sdpSessionId(description.sdp);
+    if (this.isRetiredRemoteSession(fromUserId, incomingSession)) {
+      console.warn('Ignoring answer from a closed connection of peer:', fromUserId);
+      return;
+    }
     if (this.isFromRebuiltRemote(entry, incomingSession)) {
       // Only an answer to an offer we're still waiting on can mean "the remote rebuilt".
       // Anything else is a stray duplicate (a second tab of that person answering too).
@@ -1011,9 +1168,12 @@ export class WebRtcMeshManager {
     this.clearIceRestartTimer(entry);
     this.clearOfferTimer(entry);
     this.clearLeaveGraceTimer(entry);
+    this.clearConnectTimer(entry);
+    this.retireRemoteSession(userId, entry.remoteSdpSessionId);
     entry.pc.onnegotiationneeded = null;
     entry.pc.onicecandidate = null;
     entry.pc.oniceconnectionstatechange = null;
+    entry.pc.onconnectionstatechange = null;
     entry.pc.ontrack = null;
     entry.pc.close();
     this.peers.delete(userId);
@@ -1028,6 +1188,7 @@ export class WebRtcMeshManager {
     for (const userId of Array.from(this.peers.keys())) {
       this.closePeer(userId);
     }
+    this.connectFailures.clear();
     if (this.statsTimer !== null) {
       window.clearInterval(this.statsTimer);
       this.statsTimer = null;

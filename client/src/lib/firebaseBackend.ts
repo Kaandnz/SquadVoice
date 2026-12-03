@@ -1772,13 +1772,23 @@ export const firebaseBackend = {
     const boundRoomId = activeRoomId;
     const voiceRef = ref(rtdb, roomPath(`voice/${user.id}`, boundRoomId));
     const signalsRef = ref(rtdb, roomPath(`signals/${user.id}`, boundRoomId));
-    await remove(signalsRef).catch(() => {});
-    await remove(ref(rtdb, roomPath(`voice_kicks/${user.id}`, boundRoomId))).catch(() => {});
+    // These are not awaited one by one: the client sends writes and onDisconnect hooks in
+    // call order over one connection and the server applies them in that order, so the
+    // entry below still lands after all of them. Each round trip awaited here used to add
+    // to how long joining took (several hundred ms on mobile data).
+    // Leftover signals already fired child_added while we weren't in voice (and were
+    // ignored then), so they don't come back once we claim ownership.
+    const prep = Promise.all([
+      remove(signalsRef).catch(() => {}),
+      // Joining on purpose clears any earlier admin kick marker
+      remove(ref(rtdb, roomPath(`voice_kicks/${user.id}`, boundRoomId))).catch(() => {}),
+      onDisconnect(voiceRef).remove().catch(() => {}),
+      onDisconnect(signalsRef).remove().catch(() => {}),
+    ]);
+    // Claim the entry before writing it so offers that arrive right after are not dropped
     voiceOwnerUid = user.id;
     voiceOwnerRoomId = boundRoomId;
     voiceRestorePending = false;
-    await onDisconnect(voiceRef).remove().catch(() => {});
-    await onDisconnect(signalsRef).remove().catch(() => {});
     const member: VoiceMemberState = {
       session_id: SESSION_ID,
       user_id: user.id,
@@ -1804,6 +1814,7 @@ export const firebaseBackend = {
       firebaseBackend.releaseVoiceOwnership(user.id);
       throw err;
     }
+    await prep;
   },
 
   async leaveVoice(userId: string): Promise<void> {
