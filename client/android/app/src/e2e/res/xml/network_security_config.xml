@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Debug builds only: lets the app reach the local Firebase emulators
-     (adb reverse → 127.0.0.1) over plain HTTP. Release builds keep the default. -->
+<!-- e2e build type only (never shipped): lets the app reach the local Firebase emulators
+     (adb reverse → 127.0.0.1) over plain HTTP. debug and release keep the default. -->
 <network-security-config>
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>

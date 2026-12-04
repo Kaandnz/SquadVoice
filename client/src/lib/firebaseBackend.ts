@@ -546,7 +546,11 @@ export const firebaseBackend = {
     // Legacy backward compatibility: if user holds a slot in the root server, register it in userRooms
     const slotsSnap = await get(ref(rtdb, 'slots')).catch(() => null);
     const slotsData = (slotsSnap?.val() as Record<string, string> | null) || {};
-    const holdsLegacySlot = Object.values(slotsData).includes(user.id);
+    const heldSlot = Object.entries(slotsData).find(([, uid]) => uid === user.id)?.[0];
+    const holdsLegacySlot = Boolean(heldSlot);
+    if (heldSlot && user.slot !== heldSlot) {
+      await update(ref(rtdb, `users/${user.id}`), { slot: heldSlot }).catch(() => {});
+    }
 
     if (holdsLegacySlot && !existing[DEFAULT_ROOM_ID]) {
       const nameSnap = await get(ref(rtdb, 'config/serverName')).catch(() => null);
@@ -678,10 +682,13 @@ export const firebaseBackend = {
         if (!freeSlot) {
           throw new Error(`Bu oda maksimum kullanıcı sayısına ulaştı (${MAX_ROOM_MEMBERS}/${MAX_ROOM_MEMBERS}).`);
         }
+        await update(ref(rtdb, `users/${user.id}`), { invite_code: code });
         await set(ref(rtdb, `slots/${freeSlot}`), user.id);
         slot = freeSlot;
-        await update(ref(rtdb, `users/${user.id}`), { slot }).catch(() => {});
       }
+      // The rules count someone as a member of the default server when the slot named in
+      // their profile is theirs; keep the two in step.
+      await update(ref(rtdb, `users/${user.id}`), { slot });
 
       const nameSnap = await get(ref(rtdb, 'config/serverName')).catch(() => null);
       const roomName = nameSnap?.exists() ? String(nameSnap.val()) : 'SquadVoice';

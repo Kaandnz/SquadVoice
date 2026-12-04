@@ -20,16 +20,21 @@ const ADMIN = 'u-admin';
 const ALICE = 'u-alice';
 const BOB = 'u-bob';
 const OUTSIDER = 'u-outsider';
+/** Has an account profile (e.g. signed up with Google, or for another room) but no seat here. */
+const PROFILE_ONLY = 'u-profile-only';
 const ROOM = 'r1';
+const DEFAULT_INVITE = 'SQUAD-OK';
+const ROOM_INVITE = 'ROOM-ONLY';
+const SEATS: Record<string, string> = { [ADMIN]: '1', [ALICE]: '2', [BOB]: '3' };
 
-function member(id: string, role: 'admin' | 'member') {
+function member(id: string, role: 'admin' | 'member', slot = SEATS[id] ?? '') {
   return {
     id,
     username: id,
     display_name: id,
     avatar_color: '#5865F2',
     role,
-    slot: '1',
+    slot,
     created_at: '2026-01-01T00:00:00.000Z',
   };
 }
@@ -59,7 +64,16 @@ beforeEach(async () => {
         [ADMIN]: member(ADMIN, 'admin'),
         [ALICE]: member(ALICE, 'member'),
         [BOB]: member(BOB, 'member'),
+        [PROFILE_ONLY]: member(PROFILE_ONLY, 'member', ''),
       },
+      slots: { '1': ADMIN, '2': ALICE, '3': BOB },
+      config: { inviteCode: DEFAULT_INVITE, serverName: 'Squad' },
+      invites: {
+        [DEFAULT_INVITE]: { roomId: 'default', created_by: ADMIN },
+        [ROOM_INVITE]: { roomId: ROOM, created_by: ADMIN },
+      },
+      channels: { c1: { id: 'c1', name: 'genel', kind: 'text', position: 0, created_at: 'x' } },
+      messages: { c1: { m1: { id: 'm1', content: 'gizli' } } },
       rooms: {
         [ROOM]: {
           members: {
@@ -206,6 +220,76 @@ for (const { name, path } of layouts) {
     });
   });
 }
+
+describe('default server membership (sign-up without an invite)', () => {
+  it('an account with a profile but no seat cannot read or write the server', async () => {
+    const o = db(PROFILE_ONLY);
+    await assertSucceeds(get(ref(o, `users/${PROFILE_ONLY}`))); // own profile: yes
+    for (const path of ['users', 'channels', 'messages/c1', 'presence', 'voice', 'pings', 'customSounds', 'config/serverName']) {
+      await assertFails(get(ref(o, path)));
+    }
+    await assertFails(
+      set(ref(o, 'messages/c1/m2'), {
+        id: 'm2', channel_id: 'c1', user_id: PROFILE_ONLY, username: 'x', display_name: 'x',
+        avatar_color: '#000', content: 'merhaba', created_at: 'x',
+      }),
+    );
+    await assertFails(set(ref(o, `voice/${PROFILE_ONLY}`), { user_id: PROFILE_ONLY, channel_id: 'c1' }));
+    await assertFails(
+      set(ref(o, `signals/${ALICE}/s1`), { kind: 'offer', from_user_id: PROFILE_ONLY, sdp: { type: 'offer', sdp: 'v=0' } }),
+    );
+    // and members cannot be made to signal it either
+    await assertFails(
+      set(ref(db(ALICE), `signals/${PROFILE_ONLY}/s1`), { kind: 'offer', from_user_id: ALICE, sdp: { type: 'offer', sdp: 'v=0' } }),
+    );
+  });
+
+  it('seated members still read and write', async () => {
+    await assertSucceeds(get(ref(db(ALICE), 'messages/c1')));
+    await assertSucceeds(get(ref(db(ALICE), 'users')));
+    await assertSucceeds(get(ref(db(BOB), 'channels')));
+  });
+
+  it('taking a seat needs a valid invite for this server', async () => {
+    const o = db(PROFILE_ONLY);
+    // no invite in the profile
+    await assertFails(set(ref(o, 'slots/4'), PROFILE_ONLY));
+    // an invite to another room does not open this one
+    await assertSucceeds(update(ref(o, `users/${PROFILE_ONLY}`), { invite_code: ROOM_INVITE }));
+    await assertFails(set(ref(o, 'slots/4'), PROFILE_ONLY));
+    // a made-up code neither
+    await assertSucceeds(update(ref(o, `users/${PROFILE_ONLY}`), { invite_code: 'GUESS-123' }));
+    await assertFails(set(ref(o, 'slots/4'), PROFILE_ONLY));
+    // claiming a seat that names itself in the profile is not enough without the slot
+    await assertSucceeds(update(ref(o, `users/${PROFILE_ONLY}`), { slot: '4' }));
+    await assertFails(get(ref(o, 'messages/c1')));
+    // the server's invite: seat, then access
+    await assertSucceeds(update(ref(o, `users/${PROFILE_ONLY}`), { invite_code: DEFAULT_INVITE }));
+    await assertSucceeds(set(ref(o, 'slots/4'), PROFILE_ONLY));
+    await assertSucceeds(get(ref(o, 'messages/c1')));
+    // nobody takes someone else's seat
+    await assertFails(set(ref(o, 'slots/2'), PROFILE_ONLY));
+  });
+
+  it('the very first account sets the server up without an invite', async () => {
+    await env.clearDatabase();
+    const first = db('u-first');
+    await assertSucceeds(set(ref(first, 'slots/1'), 'u-first'));
+    await assertSucceeds(set(ref(first, 'users/u-first'), member('u-first', 'admin', '1')));
+    await assertSucceeds(set(ref(first, 'config/inviteCode'), 'NEW-CODE'));
+    // the second one needs that code
+    const second = db('u-second');
+    await assertSucceeds(set(ref(second, 'users/u-second'), member('u-second', 'member', '')));
+    await assertFails(set(ref(second, 'slots/2'), 'u-second'));
+    await assertSucceeds(update(ref(second, 'users/u-second'), { invite_code: 'NEW-CODE' }));
+    await assertSucceeds(set(ref(second, 'slots/2'), 'u-second'));
+  });
+
+  it('a kicked member (seat removed) loses access', async () => {
+    await assertSucceeds(remove(ref(db(ADMIN), 'slots/3')));
+    await assertFails(get(ref(db(BOB), 'messages/c1')));
+  });
+});
 
 describe('voice entries (unchanged)', () => {
   it('members write only their own voice entry', async () => {

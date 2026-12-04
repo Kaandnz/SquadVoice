@@ -210,3 +210,61 @@ test('in a call: clips, overlay and "Sorun bildir" all work', async ({ browser }
   await a.context.close();
   await b.context.close();
 });
+
+test('signing up without an invite does not get you into the server', async ({ browser }) => {
+  const a = await register(browser, 'kaptan', 'Kaptan');
+  await a.page.getByRole('textbox').last().fill('sadece ekip görmeli');
+  await a.page.locator('.chat-composer button[type="submit"]').click();
+  await expect(a.page.getByText('sadece ekip görmeli')).toBeVisible();
+
+  // A stranger with no invite: allowed to have an account, not to see the squad
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.goto('/');
+  await assertEmulator(page);
+  await page.getByRole('button', { name: 'Kayıt Ol' }).click();
+  await page.getByPlaceholder('ornek: kagan').fill('yabanci');
+  await page.getByPlaceholder('ornek@gmail.com').fill('yabanci@e2e.test');
+  await page.getByPlaceholder('Arkadaşlarının göreceği isim').fill('Yabancı');
+  await page.getByPlaceholder('En az 6 karakter').fill('emulator-only-123');
+  await page.getByRole('button', { name: 'Hesap Oluştur' }).click();
+  await expect(page.getByRole('button', { name: /Davet Linkiyle Katıl/ })).toBeVisible();
+  await expect(page.getByText('sadece ekip görmeli')).toHaveCount(0);
+
+  // Even going straight to the database with their own session is refused
+  const attempts = await page.evaluate(async () => {
+    const fbPath = '/src/lib/firebase.ts';
+    const dbPath = '/node_modules/.vite/deps/firebase_database.js';
+    const fb = (await import(/* @vite-ignore */ fbPath)) as {
+      getFirebaseServices: () => {
+        auth: { authStateReady: () => Promise<void>; currentUser: { uid: string } | null };
+        rtdb: unknown;
+      };
+    };
+    const dbm = (await import(/* @vite-ignore */ dbPath)) as {
+      get: (r: unknown) => Promise<unknown>;
+      set: (r: unknown, v: unknown) => Promise<void>;
+      ref: (db: unknown, p: string) => unknown;
+    };
+    const { auth, rtdb } = fb.getFirebaseServices();
+    await auth.authStateReady();
+    const tryIt = async (fn: () => Promise<unknown>) => {
+      try {
+        await fn();
+        return 'allowed';
+      } catch (err) {
+        return String((err as Error).message).includes('ermission') ? 'denied' : String(err);
+      }
+    };
+    return {
+      messages: await tryIt(() => dbm.get(dbm.ref(rtdb, 'messages'))),
+      users: await tryIt(() => dbm.get(dbm.ref(rtdb, 'users'))),
+      // their own uid in a free seat: the real way in, if the rules let it
+      seat: await tryIt(() => dbm.set(dbm.ref(rtdb, 'slots/9'), auth.currentUser?.uid)),
+    };
+  });
+  expect(attempts).toEqual({ messages: 'denied', users: 'denied', seat: 'denied' });
+
+  await context.close();
+  await a.context.close();
+});

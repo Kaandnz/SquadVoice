@@ -1,8 +1,8 @@
 /**
  * End-to-end test of the Android app on an emulator against the Firebase emulators.
- * Run inside `firebase emulators:exec` with the debug APK built from an emulator-mode
+ * Run inside `firebase emulators:exec` with the e2e-build-type APK built from an emulator-mode
  * frontend (see e2e-android/README.md):
- *   ADB=<path to adb> node e2e-android/android.e2e.mjs <app-debug.apk>
+ *   ADB=<path to adb> node e2e-android/android.e2e.mjs <app-e2e.apk>
  *
  * Checks the opt-in "Telefon araması gibi davran" mode: the call is registered with
  * Telecom, a real (emulated) GSM call puts SquadVoice on hold and the app says so, and
@@ -12,7 +12,7 @@
 import { execFileSync } from 'node:child_process';
 
 const apk = process.argv[2];
-if (!apk) throw new Error('usage: node android.e2e.mjs <app-debug.apk>');
+if (!apk) throw new Error('usage: node android.e2e.mjs <app-e2e.apk>');
 const ADB = process.env.ADB ?? 'adb';
 const PKG = 'com.squadvoice.app';
 const NS = 'demo-squadvoice-default-rtdb';

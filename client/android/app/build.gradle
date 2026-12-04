@@ -22,6 +22,12 @@ android {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
+        // Only for e2e-android: like debug, plus plain HTTP to the local Firebase emulators
+        // (src/e2e). Never distributed; the shipped APK is the debug build.
+        e2e {
+            initWith debug
+            matchingFallbacks = ['debug']
+        }
     }
 }
 
