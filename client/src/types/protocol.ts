@@ -173,6 +173,11 @@ export interface AudioSettings {
   desktopNotifications: boolean;
   /** Desktop app: show the game you are playing to the room. Default on. */
   shareGameActivity?: boolean;
+  /**
+   * Android app: register calls with the system like a phone call, so an incoming phone
+   * call puts SquadVoice on hold and resumes it after. Default off: it pauses other media.
+   */
+  androidCallIntegration?: boolean;
 }
 
 export interface ScreenShareOptions {

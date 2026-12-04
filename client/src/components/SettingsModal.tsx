@@ -46,6 +46,7 @@ import type {
 } from '../types/protocol';
 import { ConfirmButton } from './ConfirmButton';
 import { DiagnosticsReportsPanel } from './DiagnosticsReportsPanel';
+import { isNativeMobileRuntime } from '../lib/nativeVoiceService';
 
 const MANUAL_MIN_DB = -80;
 const MANUAL_MAX_DB = -10;
@@ -722,6 +723,25 @@ export function SettingsModal({
                         type="checkbox"
                         checked={audioSettings.shareGameActivity !== false}
                         onChange={(e) => updateAudioSettings({ shareGameActivity: e.target.checked })}
+                      />
+                    </label>
+                  )}
+                  {isNativeMobileRuntime() && (
+                    <label className="toggle-row">
+                      <div>
+                        <strong>Telefon araması gibi davran (Android)</strong>
+                        <p>
+                          Telefon araması gelince SquadVoice beklemeye alınır, arama bitince kendiliğinden
+                          devam eder; kulaklığın kapatma tuşu görüşmeyi bitirir. Açıkken görüşme
+                          sırasında YouTube/müzik duraklayabilir. Bir sonraki girişte geçerli olur.
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={audioSettings.androidCallIntegration === true}
+                        onChange={(e) =>
+                          updateAudioSettings({ androidCallIntegration: e.target.checked })
+                        }
                       />
                     </label>
                   )}

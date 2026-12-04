@@ -14,6 +14,11 @@ export interface MobileKeepAliveStartOptions {
   onToggleDeafen?: () => void;
   onLeaveVoice: () => void;
   onResumeCall: () => void;
+  /** Android: act like a phone call (Telecom); off by default, it pauses other media. */
+  telecom?: boolean;
+  onCallHold?: () => void;
+  /** Telecom gave the line back (the phone call ended or the user resumed). */
+  onCallResume?: () => void;
 }
 
 interface WakeLockSentinelLike {
@@ -280,6 +285,9 @@ export class MobileVoiceKeepAlive {
       onToggleMute: options.onToggleMute,
       onToggleDeafen: options.onToggleDeafen,
       onHangup: options.onLeaveVoice,
+      telecom: options.telecom,
+      onCallHold: options.onCallHold,
+      onCallResume: options.onCallResume ?? options.onResumeCall,
     });
   }
 

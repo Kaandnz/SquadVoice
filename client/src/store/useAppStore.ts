@@ -34,6 +34,7 @@ import {
 import { appendSample, sampleFromStats, type QualitySample } from '../lib/connectionQuality';
 import { shouldReacquireMic } from '../lib/micDevices';
 import { mobileVoiceKeepAlive } from '../lib/mobileVoiceKeepAlive';
+import { resumeNativeCall } from '../lib/nativeVoiceService';
 import { classifyOwnVoiceEntry, isSignalFromVoiceSession } from '../lib/voiceSession';
 import { WebRtcMeshManager } from '../lib/webrtcMesh';
 import { CallDiagnostics, describePlatform, type PeerSummary } from '../lib/callDiagnostics';
@@ -109,6 +110,7 @@ const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   soundboardVolume: 0.85,
   desktopNotifications: false,
   shareGameActivity: true,
+  androidCallIntegration: false,
 };
 
 function loadAudioSettings(): AudioSettings {
@@ -186,6 +188,10 @@ export interface AppState {
   pings: SquadPing[];
   /** This device keeps the last 30 s of the call for clips. */
   clipBufferOn: boolean;
+  /** Android Telecom mode: a phone call put SquadVoice on hold (sound and mic paused). */
+  phoneCallHold: boolean;
+  /** "Görüşmeye dön" after the phone call. */
+  resumeAfterPhoneCall: () => Promise<void>;
   /** The "who's talking" overlay window is open. */
   overlayOpen: boolean;
   toggleOverlay: () => Promise<void>;
@@ -672,6 +678,25 @@ function triggerDownload(blob: Blob, fileName: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
+/** A phone call holds SquadVoice: stay out of it (no sound, no mic) until resumed. */
+function enterPhoneCallHold() {
+  if (useAppStore.getState().phoneCallHold) return;
+  callDiagnostics.record('note', 'phone call: on hold');
+  useAppStore.setState({ phoneCallHold: true });
+  audioEngine?.setDeafened(true);
+  syncMicTransmission();
+}
+
+function leavePhoneCallHold() {
+  const st = useAppStore.getState();
+  if (!st.phoneCallHold) return;
+  callDiagnostics.record('note', 'phone call: resumed');
+  useAppStore.setState({ phoneCallHold: false });
+  audioEngine?.setDeafened(st.deafened);
+  syncMicTransmission();
+  void recoverCallAfterResume();
+}
+
 /** What this device's calls did lately; sent with "Sorun bildir". */
 export const callDiagnostics = new CallDiagnostics();
 
@@ -761,6 +786,7 @@ async function recoverCallAfterResume() {
 /** Tears down this device's call state and returns to a text channel if needed. */
 function leaveVoiceLocally(toast: string | null) {
   stopClipBuffer();
+  useAppStore.setState({ phoneCallHold: false });
   const st = useAppStore.getState();
   const prevVoiceId = st.activeVoiceChannelId;
   const shouldReturnToText = !st.activeDmUserId && st.activeTextChannelId === prevVoiceId;
@@ -795,6 +821,7 @@ function syncMicTransmission() {
     !s.muted &&
     !s.deafened &&
     !s.forceMuted &&
+    !s.phoneCallHold &&
     (!s.audioSettings.pttEnabled || s.pttActive);
   audioEngine?.setMicEnabled(transmit);
   mobileVoiceKeepAlive.setMuted(!transmit, s.deafened);
@@ -1630,6 +1657,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   pings: [],
   clipBufferOn: false,
+  phoneCallHold: false,
   overlayOpen: false,
 
   toastError: null,
@@ -2243,6 +2271,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       onResumeCall: () => {
         void recoverCallAfterResume();
       },
+      telecom: joinedState.audioSettings.androidCallIntegration === true,
+      onCallHold: () => {
+        enterPhoneCallHold();
+        showInfo('Telefon görüşmesi: SquadVoice beklemede. Bitince "Görüşmeye dön"e dokun.');
+      },
+      onCallResume: leavePhoneCallHold,
     });
 
     connectVoicePeers(channelId);
@@ -2251,6 +2285,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   leaveVoice: () => {
     callDiagnostics.record('leave');
     stopClipBuffer();
+    set({ phoneCallHold: false });
     const s = get();
     const prevVoiceId = s.activeVoiceChannelId;
     const shouldReturnToText =
@@ -2319,6 +2354,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   deletePing: async (pingId) => {
     await firebaseBackend.deletePing(pingId);
+  },
+
+  resumeAfterPhoneCall: async () => {
+    await resumeNativeCall();
+    leavePhoneCallHold();
   },
 
   toggleClipBuffer: async () => {

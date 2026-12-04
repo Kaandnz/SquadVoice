@@ -91,7 +91,13 @@ try {
   );
   await main.waitForLoadState('domcontentloaded');
 
-  check('runs inside Tauri', await main.evaluate(() => '__TAURI_INTERNALS__' in window));
+  // The page may still navigate once while the app boots; retry until it has settled
+  const inTauri = await waitFor(
+    () => main.evaluate(() => document.readyState === 'complete' && '__TAURI_INTERNALS__' in window),
+    20_000,
+    'app page loaded',
+  ).catch(() => false);
+  check('runs inside Tauri', inTauri === true);
   // Safety: the bundle must be the emulator build, never the real project
   const bundleCheck = await waitFor(
     () =>

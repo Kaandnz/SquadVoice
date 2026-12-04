@@ -3775,3 +3775,20 @@ html.overlay-page #root {
   background: rgba(17, 18, 20, 0.62);
   font-size: 12px;
 }
+
+/* ---- Android: SquadVoice held for a phone call ---- */
+.phone-hold-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 8px 12px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid #f0b232;
+  background: rgba(240, 178, 50, 0.12);
+  font-size: 13px;
+}
+.phone-hold-banner button {
+  margin-left: auto;
+}

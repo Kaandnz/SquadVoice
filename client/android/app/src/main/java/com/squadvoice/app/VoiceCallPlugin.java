@@ -70,6 +70,10 @@ public class VoiceCallPlugin extends Plugin {
         } catch (Exception ignored) {
             // Do not crash voice join if OS blocks background start
         }
+        if (Boolean.TRUE.equals(call.getBoolean("telecom", false))) {
+            // Opt-in: hold on phone calls. Failure only means we run without it.
+            TelecomCallManager.startCall(ctx, call.getString("channelName", "SquadVoice"));
+        }
         call.resolve();
     }
 
@@ -104,8 +108,17 @@ public class VoiceCallPlugin extends Plugin {
         call.resolve();
     }
 
+    /** "Görüşmeye dön" after a phone call held the SquadVoice call. */
+    @PluginMethod
+    public void resume(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("resumed", TelecomCallManager.resumeHeldCall());
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void stop(PluginCall call) {
+        TelecomCallManager.endCall();
         Context ctx = getContext();
         if (ctx != null) {
             Intent intent = new Intent(ctx, VoiceCallService.class);

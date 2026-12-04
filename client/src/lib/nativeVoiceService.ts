@@ -6,6 +6,8 @@ interface VoiceCallNativePlugin {
     serverName: string;
     muted: boolean;
     deafened?: boolean;
+    /** Register the call with Android Telecom (hold on phone calls). */
+    telecom?: boolean;
   }): Promise<void>;
   update(options: {
     channelName?: string;
@@ -14,8 +16,10 @@ interface VoiceCallNativePlugin {
     deafened?: boolean;
   }): Promise<void>;
   stop(): Promise<void>;
+  /** "Görüşmeye dön": takes the line back after a phone call held us (Telecom mode). */
+  resume(): Promise<{ resumed: boolean }>;
   addListener(
-    eventName: 'toggleMute' | 'toggleDeafen' | 'hangup',
+    eventName: 'toggleMute' | 'toggleDeafen' | 'hangup' | 'callHold' | 'callResume',
     listenerFunc: () => void,
   ): Promise<PluginListenerHandle>;
 }
@@ -52,6 +56,11 @@ export async function startNativeVoiceService(options: {
   onToggleMute: () => void;
   onToggleDeafen?: () => void;
   onHangup: () => void;
+  telecom?: boolean;
+  /** A phone call put the SquadVoice call on hold (Telecom mode only). */
+  onCallHold?: () => void;
+  /** The phone call ended and SquadVoice is active again. */
+  onCallResume?: () => void;
 }): Promise<void> {
   if (!isNativeMobileRuntime()) return;
   await clearNativeListeners();
@@ -62,6 +71,12 @@ export async function startNativeVoiceService(options: {
       handles.push(await VoiceCall.addListener('toggleDeafen', options.onToggleDeafen));
     }
     handles.push(await VoiceCall.addListener('hangup', options.onHangup));
+    if (options.onCallHold) {
+      handles.push(await VoiceCall.addListener('callHold', options.onCallHold));
+    }
+    if (options.onCallResume) {
+      handles.push(await VoiceCall.addListener('callResume', options.onCallResume));
+    }
     listenerHandles = handles;
   } catch {
     // Ignore listener registration errors
@@ -71,6 +86,7 @@ export async function startNativeVoiceService(options: {
     serverName: options.serverName,
     muted: options.muted,
     deafened: Boolean(options.deafened),
+    telecom: Boolean(options.telecom),
   }).catch(() => {});
 }
 
@@ -82,6 +98,16 @@ export function updateNativeVoiceService(options: {
 }): void {
   if (!isNativeMobileRuntime()) return;
   VoiceCall.update(options).catch(() => {});
+}
+
+/** Resumes the Telecom call held for a phone call; false if there was nothing to resume. */
+export async function resumeNativeCall(): Promise<boolean> {
+  if (!isNativeMobileRuntime()) return false;
+  try {
+    return (await VoiceCall.resume()).resumed;
+  } catch {
+    return false;
+  }
 }
 
 export function stopNativeVoiceService(): void {

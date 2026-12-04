@@ -181,6 +181,8 @@ export function VoiceStage({ onOpenShareModal }: VoiceStageProps) {
     toggleClipBuffer,
     overlayOpen,
     toggleOverlay,
+    phoneCallHold,
+    resumeAfterPhoneCall,
     saveClip,
     playRoomSoundboard,
     addCustomSound,
@@ -1097,6 +1099,22 @@ export function VoiceStage({ onOpenShareModal }: VoiceStageProps) {
           </button>
           {renderCollapseButton('in-actions')}
         </div>
+
+        {phoneCallHold && (
+          <div className="phone-hold-banner" role="status">
+            <span>
+              Telefon görüşmesi nedeniyle SquadVoice beklemede: arkadaşlarını duymuyorsun, onlar da
+              seni duymuyor.
+            </span>
+            <button
+              type="button"
+              className="primary-btn small"
+              onClick={() => runVoiceAction(resumeAfterPhoneCall)}
+            >
+              Görüşmeye dön
+            </button>
+          </div>
+        )}
 
         {soundboardOpen &&
           soundboardPos &&
